@@ -1,0 +1,12 @@
+run_id,stage,epoch,total_epochs,train_loss,train_acc_pct,eval_acc_pct,eval_macro_f1,eval_far_pct,infer_us,elapsed_ms,delta_w_norm,n_train,n_test
+run1_userA_board1,pre_train_eval,0,40,,,28.00,0.2260,40.00,193.1,,0.0000,50,25
+run1_userA_board1,train,1,40,1.5742,44.0,,,,,,,,50,25
+run1_userA_board1,train,5,40,0.7836,92.0,,,,,,,,50,25
+run1_userA_board1,train,10,40,0.2512,98.0,,,,,,,,50,25
+run1_userA_board1,train,15,40,0.1290,98.0,,,,,,,,50,25
+run1_userA_board1,train,20,40,0.0866,98.0,,,,,,,,50,25
+run1_userA_board1,train,25,40,0.0661,100.0,,,,,,,,50,25
+run1_userA_board1,train,30,40,0.0539,100.0,,,,,,,,50,25
+run1_userA_board1,train,35,40,0.0430,100.0,,,,,,,,50,25
+run1_userA_board1,train,40,40,0.0376,100.0,,,,,699,7.5324,50,25
+run1_userA_board1,post_train_eval,40,40,,,100.00,1.0000,0.00,192.4,699,7.5324,50,25

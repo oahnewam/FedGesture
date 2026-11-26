@@ -1,0 +1,16 @@
+id,gesture_class,gesture_name,dur_ms,frames,peak_da_g,peak_gyro_dps,dom_acc_axis,dom_gyro_axis,clipped
+1,0,Swipe_Left,767,110,1.16,343,X,Y,no
+2,0,Swipe_Left,666,98,1.23,329,X,Y,no
+3,0,Swipe_Left,700,102,1.03,351,X,Z,no
+4,1,Swipe_Right,852,120,1.19,252,X,Y,no
+5,1,Swipe_Right,371,63,1.27,314,X,Y,no
+6,1,Swipe_Right,430,70,1.28,264,X,Y,no
+7,2,Circle,1501,179,0.69,154,Z,Z,no
+8,2,Circle,1500,179,0.54,128,Z,Z,no
+9,2,Circle,1501,179,0.63,156,Z,Z,no
+10,3,Flip_Shake,767,110,3.65,405,Y,X,YES
+11,3,Flip_Shake,944,131,2.82,244,Y,X,no
+12,3,Flip_Shake,1029,141,2.81,274,Y,X,no
+13,4,Idle_Disturb,160,38,2.63,164,Z,X,no
+14,4,Idle_Disturb,902,126,0.77,157,Z,Y,no
+15,4,Idle_Disturb,675,99,0.33,215,Z,Y,no

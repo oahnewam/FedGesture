@@ -1,7 +1,7 @@
 # FedGesture — AI Handoff & Status Board
 
-- **Last updated**: 2026-11-25
-- **Project phase**: Phase 0 — Repository & Architecture Skeleton Ready
+- **Last updated**: 2026-11-26
+- **Project phase**: Phase 2 Core Verified (4-grade ODL milestone passed on hardware!) — Next: Session CSV Dataset Collection & Serial FedAvg (5-grade FL)
 - **Target course**: EITP40 Machine Learning for IoT (Lund University)
 
 ---
@@ -29,14 +29,16 @@
 | Sensor sanity test | `firmware/gesture_sensor_check/gesture_sensor_check.ino` | Ready to flash | Streams 6-axis IMU + LED motion indicator at `115200 baud` |
 | Firmware config | `firmware/fedgesture_node/config.h` | Ready | 5 classes, 36 features (`6×6`), MLP `36->16->5` (677 params) |
 | Feature extractor | `firmware/fedgesture_node/features.h` | Implemented | Linear temporal resampling + physical accel/gyro scaling |
-| On-device MLP trainer | `firmware/fedgesture_node/mlp_trainer.h` | **Skeleton (TODO)** | Struct & method signatures defined; backprop/SGD to implement |
-| Serial weight sync | `firmware/fedgesture_node/protocol.h` | **Skeleton (TODO)** | Needs `GET_WEIGHTS` / `SET_WEIGHTS` parser & serializer |
-| Main node firmware | `firmware/fedgesture_node/fedgesture_node.ino` | **Skeleton (TODO)** | Needs capture trigger state machine + Serial command loop |
-| Data collector | `coordinator/collect_data.py` | **Skeleton (TODO)** | Guided session CSV recorder over Serial |
+| On-device MLP trainer | `firmware/fedgesture_node/mlp_trainer.h` | **Verified on board** | 40 epochs on 50 samples in **699 ms**, `||dW||_2=7.5324`, infer **192.4 us**, test acc **28% -> 100%** (n=25) |
+| Serial weight sync | `firmware/fedgesture_node/protocol.h` | **Written (untested)** | `GET_WEIGHTS` / `SET_WEIGHTS` with checksum matching `docs/protocol.md` v0.2 |
+| Main node firmware | `firmware/fedgesture_node/fedgesture_node.ino` | **Updated (v2)** | v1 verified (699 ms / 100% n=25); v2 adds 3D gravity linear-accel trigger, 180/75 pools, `CLEAR_CLASS`, `LOAD_SAMPLE` |
+| Data collector | `coordinator/collect_data.py` | **Written (untested)** | Guided Serial session collector archiving 36-D features to `data/raw/` with undo |
+| Dataset loader | `coordinator/load_dataset.py` | **Written (untested)** | Restores pre-recorded CSV samples into board SRAM via `LOAD_SAMPLE` (data only, no weights) for fast demo/re-runs |
 | FedAvg coordinator | `coordinator/fedavg_server.py` | **Partial (TODO)** | `fedavg()` implemented; needs Serial orchestration loop |
 | Live dashboard | `coordinator/live_dashboard.py` | **Skeleton (TODO)** | Real-time loss/accuracy & gesture visualization for demo |
 | Offline evaluation | `experiments/eval_baselines.py`, `plot_results.py` | **Skeleton (TODO)** | 1-NN, Local-only, FedAvg, Centralized comparisons & plots |
-| 1-page Proposal | `docs/proposal/` | **TODO** | Needs updated 1-page English Proposal for `FedGesture` |
+| 1-page Proposal | `docs/proposal/FedGesture_Proposal.docx` & `.pdf` | Done | 1-page verified; note: TA requires **training from scratch on-device (no PC pretraining)** |
+| Report assets & READMEs | `docs/report/README.md`, `evidence_log.md`, `results/README.md`, `data/README.md` | Ready | Maps all 3-page report sections to `results/logs/`, `tables/`, `figures/`; Stage 0 CSV logged |
 
 ---
 
@@ -72,3 +74,4 @@ Copy and paste this to start a new AI session on this repository:
 ## 5. Change Log
 
 - **2026-11-25**: Initialized `FedGesture` repository structure, `config.h`, `features.h`, `gesture_sensor_check.ino`, `docs/protocol.md`, `AGENTS.md`, `CLAUDE.md`, and `docs/AI_HANDOFF.md`.
+- **2026-11-26**: Completed Stage 0 hardware check (~119.3 Hz ODR, 5-class axis orthogonality verified; expanded `MAX_RAW_FRAMES` to 220 for `Circle`); archived `results/logs/stage0_sensor_check.csv`; generated 1-page Proposal; moved `report_template.docx` into `docs/report/` and added Report对接 READMEs (`docs/report/README.md`, `results/README.md`, `data/README.md`). Confirmed TA rule: **100% from-scratch on-device training (no PC pretraining)**.

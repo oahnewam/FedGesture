@@ -1,0 +1,9 @@
+metric,value,unit,limit,utilization_pct,source,status
+flash_program_storage,113656,bytes,983040,11.56,Arduino IDE compile (fedgesture_node.ino),verified
+sram_static_global,92720,bytes,262144,35.37,Arduino IDE compile (Mbed OS + Serial + IMU + MLP + buffers),verified
+sram_remaining_local,169424,bytes,262144,64.63,Arduino IDE compile,verified
+model_parameters,677,float32,,0.0,config.h (36->16->5 MLP),verified
+weight_payload_per_round,2708,bytes,,0.0,677 x 4 bytes float32,verified
+mlp_inference_avg_us,192.4,us,,,fedgesture_node EVAL (n=25),verified
+train_40epochs_n50_ms,699,ms,,,fedgesture_node TRAIN 40 0.05 (dw=7.5324),verified
+serial_fedavg_round_ms,TBD,ms,,,fedavg_server.py,pending
