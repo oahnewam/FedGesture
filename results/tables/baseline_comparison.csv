@@ -1,0 +1,10 @@
+method,userA_acc_pct,userA_macro_f1,userA_far_pct,userB_acc_pct,userB_macro_f1,userB_far_pct,mean_acc_pct,mean_macro_f1,mean_far_pct,notes
+1-NN (Local A),96.00,0.9608,0.00,84.00,0.8470,0.00,90.00,0.9039,0.00,Template matching on User A train
+1-NN (Local B),36.00,0.3030,0.00,98.00,0.9799,0.00,67.00,0.6415,0.00,Template matching on User B train
+1-NN (Pooled A+B),96.00,0.9608,0.00,98.00,0.9799,0.00,97.00,0.9704,0.00,Centralized template matching upper ref
+Local MLP (Board 1 / User A),84.00,0.8454,20.00,82.00,0.8126,0.00,83.00,0.8290,10.00,60 epochs on User A only
+Local MLP (Board 2 / User B),36.00,0.2615,10.00,98.00,0.9799,0.00,67.00,0.6207,5.00,60 epochs on User B only
+"FedAvg MLP (R=5, E=10, lr=0.05)",68.00,0.6596,0.00,98.00,0.9799,0.00,83.00,0.8198,0.00,50 local epochs; high Client Drift
+"FedAvg MLP (R=10, E=5, lr=0.05)",84.00,0.8319,0.00,98.00,0.9799,0.00,91.00,0.9059,0.00,50 local epochs; reduced Client Drift
+"FedAvg (R=5,E=10) + 5ep Fine-Tune",82.00,0.7999,10.00,98.00,0.9799,0.00,90.00,0.8899,5.00,Personalized local adaptation (lr=0.02)
+Centralized MLP (Pooled A+B),78.00,0.7841,30.00,98.00,0.9799,0.00,88.00,0.8820,15.00,Upper bound (raw data pooled on PC)

@@ -37,15 +37,29 @@
   - 串口单轮 FedAvg 通信耗时（ms）与传输校验成功率（以及是否扩展 BLE）。
 
 ## 3. Task 3: Evaluation and Results 证据
-- **待补充（采集并实验后立刻填）**：
-  - 4 种方法对比表（1-NN、Local-Only、FedAvg、Centralized Upper Bound）的同用户 / 跨用户准确率与 Macro-F1；
-  - 5×5 混淆矩阵图（`results/`）；
-  - 连续佩戴/日常拿放的 False Activation Rate；
-  - 未见第三人 Zero-shot vs Few-shot（如 3-shot / 5-shot）板上微调曲线。
+- **正式双用户数据集已采集并入库（2026-12-06）**：
+  - User A / Board 1：`data/raw/userA_board1_train.csv`（100 条，5 类 × 20）与 `userA_board1_test.csv`（50 条，5 类 × 10）
+  - User B / Board 2：`data/raw/userB_board2_train.csv`（100 条，5 类 × 20）与 `userB_board2_test.csv`（50 条，5 类 × 10）
+- **基线、联邦消融与集中式上限对比（已复现生成）**：
+  - 汇总数据表：[baseline_comparison.csv](../../results/tables/baseline_comparison.csv)（由 `experiments/eval_baselines.py` 自动生成）
+  - 定量漂移与误差根因分析：[dataset_shift_analysis.md](../../results/logs/dataset_shift_analysis.md)
+  - 核心实测结论（离线等价复现 + 硬件 BLE 5 轮已跑通）：
+    - `1-NN (Local A / Local B)`：Mean `90.0%` / `67.0%`（B 测 A 暴跌至 `36.0%`，且需共享样本不满足隐私要求）
+    - `Local MLP (User A only)`：A=`84.0%`, B=`82.0%`, Mean=`83.0%` (`F1=0.829`)
+    - `Local MLP (User B only)`：A=`36.0%`, B=`98.0%`, Mean=`67.0%` (`F1=0.621`)
+    - `FedAvg (R=5, E=10, lr=0.05)`：A=`68.0%`, B=`98.0%`, Mean=`83.0%` (`F1=0.820`) — 出现 Client Drift，大量温和动作被误判为 `4:Disturb`
+    - `FedAvg (R=10, E=5, lr=0.05)`：A=`84.0%`, B=`98.0%`, **Mean=`91.0%` (`F1=0.906`)** — 相同 50-epoch 计算量下抑制 Client Drift，显著超越单板本地模型
+    - `FedAvg (R=5, E=10) + 5ep Fine-Tune`：A=`82.0%`, B=`98.0%`, **Mean=`90.0%` (`F1=0.890`)**
+    - `Centralized MLP (Pooled A+B)`：A=`78.0%`, B=`98.0%`, Mean=`88.0%` (`F1=0.882`)
+- **待补充（下一次真机 `R=10, E=5` BLE 联调后归档）**：
+  - 真实双板 BLE 10 轮日志 `results/logs/stage3_ble_fedavg_*.csv`（含每轮实测 `up_ms / down_ms / retries`）；
+  - 5×5 混淆矩阵高清图与收敛曲线图（`results/figures/`）；
+  - 未见第三人 Zero-shot vs Few-shot（3–5 shot）板上微调曲线。
 
 ## 4. Deviations from the Initial Plan（计划偏差与工程权衡）
 - **2026-11-26（窗口长度调整）**：原规划捕获窗口约 1.0 s（140 帧），阶段 0 实测发现 `Circle` 手势常达 1.5 s 并被截断，因此将最大采集缓冲扩大至 **220 帧（~1.85 s）**，保证完整捕获画圈轨迹同时不增加重采样后的 36 维特征存储开销。
 - **2026-11-26（触发算法升级 & 多握姿回放池扩容）**：首轮实测发现纯水平向右挥（`Swipe_Right`）触发灵敏度偏低。物理根因是原标量判据 `||a| - 1g|` 存在垂直重力正交压缩（如 0.6 g 纯水平加速仅产生 `sqrt(0.6^2+1^2)-1 = 0.166 g` 变化）。改用**三维低通重力跟踪 + 真 3D 线性加速度** `|a - g_est|`（阈值 `0.35 g / 90 °/s`，动作中冻结重力估计），彻底消除水平平移盲区且兼容任意握持倾角；同时利用实测 SRAM 裕量（原仅占 35%），将板载回放池从 `100/50` 扩至 **`180/75`** 以支持多握持方向增强训练。
+- **2026-12-06（USB-CDC 串口分片修复 & 提前落地纯板对板 BLE 联邦）**：原计划 Phase 1 仅用 PC 串口做 FedAvg、BLE 作为可选扩展；实际提前跑通了**两块 Arduino 之间的纯板对板 BLE 无线参数共享与板端 FedAvg**（`firmware/fedgesture_ble_node/`，每包 20 B 二进制分片 × 170 包 + 校验和）。同时在批量导入 CSV 时发现整行 ~320 B 会溢出 Mbed OS 256 B USB-CDC RX 缓冲，改为 55 B 分片 + 重试根治。针对初轮 5 轮 BLE 联调中的不对称掉点，通过定量分布分析定位出跨用户握姿差异、重力直流分量主导、`Disturb` 能量偏高、长尾拖窗与 `R=5, E=10` 的 Client Drift 根因，并验证 `R=10, E=5` 与本地 5-epoch 微调可有效解决。
 - **待补充**：后续任何模型超参、通信方式（串口 vs BLE）、硬件数量（单板 vs 双板）的变更均在此记录原因与日期。
 
 ## 5. Links to the Final Outcome

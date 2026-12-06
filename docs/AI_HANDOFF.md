@@ -36,7 +36,7 @@
 | Dataset loader | `coordinator/load_dataset.py` | **Written (untested)** | Restores pre-recorded CSV samples into board SRAM via `LOAD_SAMPLE` (data only, no weights) for fast demo/re-runs |
 | FedAvg coordinator | `coordinator/fedavg_server.py` | **Partial (TODO)** | `fedavg()` implemented; needs Serial orchestration loop |
 | Live dashboard | `coordinator/live_dashboard.py` | **Skeleton (TODO)** | Real-time loss/accuracy & gesture visualization for demo |
-| Offline evaluation | `experiments/eval_baselines.py`, `plot_results.py` | **Skeleton (TODO)** | 1-NN, Local-only, FedAvg, Centralized comparisons & plots |
+| Offline evaluation | `experiments/eval_baselines.py`, `plot_ble_fedavg.py` | **Done (v1)** | Evaluated real User A & B datasets -> `results/tables/baseline_comparison.csv` & `results/logs/dataset_shift_analysis.md` |
 | 1-page Proposal | `docs/proposal/FedGesture_Proposal.docx` & `.pdf` | Done | 1-page verified; note: TA requires **training from scratch on-device (no PC pretraining)** |
 | Report assets & READMEs | `docs/report/README.md`, `evidence_log.md`, `results/README.md`, `data/README.md` | Ready | Maps all 3-page report sections to `results/logs/`, `tables/`, `figures/`; Stage 0 CSV logged |
 
