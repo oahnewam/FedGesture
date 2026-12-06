@@ -442,8 +442,23 @@ def replace_single_class_in_csv(
                 print("  无效输入，请按 Enter / 输入 u / 输入 r。")
 
 
+def choose_csv_interactive() -> str:
+    csvs = sorted(f for f in os.listdir(SCRIPT_DIR) if f.lower().endswith(".csv"))
+    if not csvs:
+        return input("当前目录未找到 CSV，请手动输入 CSV 路径: ").strip().strip('"')
+    print("\n当前目录检测到以下 CSV 文件：")
+    for idx, name in enumerate(csvs):
+        print(f"  [{idx}] {name}")
+    choice = input("请选择要修改的 CSV 序号（或直接输入路径）[默认 0]: ").strip().strip('"')
+    if not choice:
+        return os.path.join(SCRIPT_DIR, csvs[0])
+    if choice.isdigit() and 0 <= int(choice) < len(csvs):
+        return os.path.join(SCRIPT_DIR, csvs[int(choice)])
+    return choice
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Record 20 TRAIN + 10 TEST gestures per class into data_collection/.")
+    parser = argparse.ArgumentParser(description="Record 20 TRAIN + 10 TEST gestures per class.")
     parser.add_argument("--port", default=None, help="Serial port (e.g., COM5). Prompts if omitted.")
     parser.add_argument("--baud", type=int, default=115200, help="Serial baud rate")
     parser.add_argument("--user", default=None, help="User ID (e.g., userA, userB, userC_unseen)")
@@ -465,6 +480,24 @@ def main() -> None:
     print("  FedGesture 数据集录制工具（默认每类 20 TRAIN + 10 TEST）")
     print("  注意：运行前请确保已关闭 Arduino IDE 的 Serial Monitor！")
     print("================================================================")
+
+    # Interactive mode menu when launched directly (e.g. VS Code Run button without CLI flags)
+    if args.replace_class is None and args.user is None and args.only == "both":
+        print("\n请选择操作模式：")
+        print("  [1] 录制完整数据集（每类 20 TRAIN + 10 TEST）")
+        print("  [2] 单独重录/替换已有 CSV 中的某一个动作（例如只改 4:Idle_Disturb）")
+        mode_sel = input("请输入选项 [1/2，默认 1]: ").strip()
+        if mode_sel == "2":
+            args.csv = choose_csv_interactive()
+            print("\n动作编号：0=Swipe_Left  1=Swipe_Right  2=Circle  3=Flip_Shake  4=Idle_Disturb")
+            cls_in = input("请输入要单独重录的类别编号 (0-4) [默认 4]: ").strip()
+            args.replace_class = int(cls_in) if cls_in in ("0", "1", "2", "3", "4") else 4
+            default_pool = "TEST" if "test" in os.path.basename(args.csv).lower() else "TRAIN"
+            pool_in = input(f"目标池子 (TRAIN / TEST) [默认 {default_pool}]: ").strip().upper()
+            args.pool = pool_in if pool_in in ("TRAIN", "TEST") else default_pool
+            default_cnt = 10 if args.pool == "TEST" else 20
+            cnt_in = input(f"重录条数 [默认 {default_cnt}]: ").strip()
+            args.count = int(cnt_in) if cnt_in.isdigit() and int(cnt_in) > 0 else default_cnt
 
     port = args.port or choose_port_interactive()
 
