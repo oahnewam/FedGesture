@@ -15,6 +15,7 @@ Usage (CLI arguments):
     python record_dataset.py --port COM5 --user userA --board board1
     python record_dataset.py --port COM5 --user userB --board board2 --train-per-class 20 --test-per-class 10
     python record_dataset.py --port COM5 --user userA --board board1 --only test
+    python record_dataset.py --replace-class 4 --pool TRAIN --count 20 --csv userA_board1_train.csv
 """
 
 import argparse
@@ -326,6 +327,121 @@ def quick_board_verify(ser: serial.Serial) -> None:
             break
 
 
+def replace_single_class_in_csv(
+    ser: serial.Serial,
+    csv_path: str,
+    target_class: int,
+    pool: str,
+    count: int,
+) -> None:
+    if not os.path.isabs(csv_path) and not os.path.exists(csv_path):
+        alt = os.path.join(SCRIPT_DIR, csv_path)
+        if os.path.exists(alt):
+            csv_path = alt
+    if not os.path.exists(csv_path):
+        print(f"ERROR: 找不到 CSV 文件: {csv_path}")
+        sys.exit(1)
+
+    with open(csv_path, "r", encoding="utf-8") as f:
+        reader = csv.reader(f)
+        header = next(reader, None)
+        existing_rows = list(reader)
+
+    if not header or len(header) < 9:
+        print(f"ERROR: CSV 表头格式无效: {csv_path}")
+        sys.exit(1)
+
+    kept_rows = [r for r in existing_rows if len(r) >= 9 and int(r[5]) != target_class]
+    removed_n = len(existing_rows) - len(kept_rows)
+
+    # Infer user / board / session metadata from existing rows
+    ref = kept_rows[0] if kept_rows else (existing_rows[0] if existing_rows else None)
+    user = ref[1] if ref else "userA"
+    board = ref[2] if ref else "board1"
+    session_label = ref[3] if ref else ("train_s1" if pool == "TRAIN" else "test_s2")
+
+    cls_id, cls_name, tip = CLASSES[target_class]
+    print("\n" + "#" * 64)
+    print(f"  单类替换模式: 仅重录 Class {cls_id} ({cls_name}) 共 {count} 条 -> [{pool}]")
+    print(f"  目标文件: {csv_path}")
+    print(f"  已保留其他类别 {len(kept_rows)} 条，将替换原有的 {removed_n} 条 {cls_name}")
+    print("#" * 64)
+
+    while True:
+        send_cmd(ser, f"CLEAR_CLASS {cls_id} {pool}")
+        clr_c, _ = wait_for_prefix(ser, ["OK CLEAR_CLASS", "ERR"], timeout=3.0)
+        print(f"板端清空 Class {cls_id} ({pool}): {clr_c}")
+
+        print(f"\n动作规范: {tip}")
+        if msvcrt is not None:
+            print("[提示] 中途录错可在挥下一条前按键盘 'u' 键（免回车）立刻撤回上一条！")
+        input("准备好后按 [Enter] 开始录制...")
+
+        new_rows: List[list] = []
+        durs: List[int] = []
+        k = 1
+        aborted = False
+        while k <= count:
+            print(f"  [{cls_name}] {k:02d}/{count} -> 请做动作 (或按 u 撤回上一条)...", end="", flush=True)
+            status, res = capture_one_sample(ser, cls_id, pool, allow_live_undo=(len(new_rows) > 0))
+            if status == "UNDO":
+                send_cmd(ser, f"UNDO {pool}")
+                undo_resp, _ = wait_for_prefix(ser, ["OK UNDO", "ERR"], timeout=3.0)
+                new_rows.pop()
+                durs.pop()
+                k -= 1
+                print(f"\n  <<< 已撤回第 {k:02d} 条 ({undo_resp})，请重录该条！>>>")
+                continue
+            if status != "OK" or res is None:
+                aborted = True
+                break
+            pool_total, dur_ms, frames, feats = res
+            durs.append(dur_ms)
+            print(f" OK (dur={dur_ms}ms, frames={frames}, board_{pool.lower()}={pool_total})")
+            new_rows.append([
+                datetime.now().isoformat(timespec="seconds"),
+                user, board, session_label, pool,
+                cls_id, cls_name, dur_ms, frames
+            ] + feats)
+            k += 1
+
+        if aborted:
+            continue
+
+        avg_dur = sum(durs) / len(durs) if durs else 0.0
+        print(f"  完成 {cls_name} ({len(new_rows)} 条，平均耗时 {avg_dur:.0f} ms)。")
+
+        while True:
+            action = input("  按 [Enter] 合并写入 CSV | 输入 'u' 撤销重录最后1条 | 输入 'r' 整类重录: ").strip().lower()
+            if action == "":
+                merged = kept_rows + new_rows
+                merged.sort(key=lambda r: int(r[5]))
+                save_rows(csv_path, merged)
+                print(f"\n已更新 {csv_path}（总计 {len(merged)} 条，其中 {cls_name}={len(new_rows)} 条）！")
+                return
+            elif action == "u" and new_rows:
+                send_cmd(ser, f"UNDO {pool}")
+                undo_resp, _ = wait_for_prefix(ser, ["OK UNDO", "ERR"], timeout=3.0)
+                new_rows.pop()
+                durs.pop()
+                print(f"  已撤销最后 1 条 ({undo_resp})，请重做最后 1 次 [{cls_name}]...", end="", flush=True)
+                st2, res = capture_one_sample(ser, cls_id, pool, allow_live_undo=False)
+                if st2 == "OK" and res is not None:
+                    pool_total, dur_ms, frames, feats = res
+                    durs.append(dur_ms)
+                    new_rows.append([
+                        datetime.now().isoformat(timespec="seconds"),
+                        user, board, session_label, pool,
+                        cls_id, cls_name, dur_ms, frames
+                    ] + feats)
+                    print(f" 重录 OK (dur={dur_ms}ms, frames={frames})")
+            elif action == "r":
+                print("  准备重新录制本类...")
+                break
+            else:
+                print("  无效输入，请按 Enter / 输入 u / 输入 r。")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Record 20 TRAIN + 10 TEST gestures per class into data_collection/.")
     parser.add_argument("--port", default=None, help="Serial port (e.g., COM5). Prompts if omitted.")
@@ -335,6 +451,14 @@ def main() -> None:
     parser.add_argument("--train-per-class", type=int, default=20, help="TRAIN samples per class (default: 20)")
     parser.add_argument("--test-per-class", type=int, default=10, help="TEST samples per class (default: 10)")
     parser.add_argument("--only", choices=["both", "train", "test"], default="both", help="Which split(s) to record")
+    parser.add_argument("--replace-class", type=int, choices=[0, 1, 2, 3, 4], default=None,
+                        help="Replace ONLY this class (0..4) inside an existing CSV file")
+    parser.add_argument("--pool", choices=["TRAIN", "TEST"], default="TRAIN",
+                        help="Target board pool when using --replace-class (default: TRAIN)")
+    parser.add_argument("--count", type=int, default=None,
+                        help="Number of samples to record when using --replace-class (default: 20 for TRAIN, 10 for TEST)")
+    parser.add_argument("--csv", default=None,
+                        help="Path to existing CSV to update when using --replace-class")
     args = parser.parse_args()
 
     print("================================================================")
@@ -343,6 +467,31 @@ def main() -> None:
     print("================================================================")
 
     port = args.port or choose_port_interactive()
+
+    if args.replace_class is not None:
+        if not args.csv:
+            print("ERROR: 使用 --replace-class 时必须通过 --csv 指定要修改的 CSV 文件路径。")
+            sys.exit(1)
+        cnt = args.count if args.count is not None else (20 if args.pool == "TRAIN" else 10)
+        print(f"\n正在连接 {port} @ {args.baud} baud...")
+        ser = serial.Serial(port, args.baud, timeout=0.08)
+        time.sleep(1.5)
+        ser.reset_input_buffer()
+        try:
+            send_cmd(ser, "PING")
+            pong, _ = wait_for_prefix(ser, ["OK PONG"], timeout=5.0)
+            if not pong:
+                print("ERROR: 板子未响应 PING。请确认已烧录 fedgesture_node.ino 且已关闭 Serial Monitor。")
+                sys.exit(1)
+            print(f"连接成功: {pong}")
+            replace_single_class_in_csv(ser, args.csv, args.replace_class, args.pool, cnt)
+        except KeyboardInterrupt:
+            print("\n[已中断] 原 CSV 未被修改。")
+        finally:
+            send_cmd(ser, "STOP")
+            ser.close()
+        return
+
     user = args.user or (input("请输入录制用户代号（如 userA / userB）[默认 userA]: ").strip() or "userA")
     board = args.board or (input("请输入板子编号（如 board1 / board2）[默认 board1]: ").strip() or "board1")
 
