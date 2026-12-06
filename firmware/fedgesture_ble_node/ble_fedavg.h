@@ -133,6 +133,8 @@ inline bool runBleServeOnce(GestureMLP &model, int nTrainSamples, unsigned long 
 
     while (central.connected()) {
       BLE.poll();
+      bool finishDown = false;
+      float expectedDownSum = 0.0f;
 
       if (fedCtrlChar.written()) {
         uint8_t cmd[20] = {0};
@@ -158,30 +160,8 @@ inline bool runBleServeOnce(GestureMLP &model, int nTrainSamples, unsigned long 
             memset(rxSeen, 0, sizeof(rxSeen));
             rxCount = 0;
           } else if (cmd[0] == FED_CMD_END_DOWN && len >= 12) {
-            float expSum = 0.0f;
-            memcpy(&expSum, &cmd[8], sizeof(float));
-            float gotSum = bleWeightChecksum(blePeerFlat);
-            bool ok = (rxCount == BLE_NUM_CHUNKS) && (fabsf(gotSum - expSum) < 1e-2f);
-
-            if (ok) {
-              model.importWeights(blePeerFlat);
-              completed = true;
-            }
-            uint8_t rsp[20] = {0};
-            rsp[0] = ok ? FED_RSP_DOWN_OK : FED_RSP_DOWN_ERR;
-            memcpy(&rsp[8], &gotSum, sizeof(float));
-            fedCtrlChar.writeValue(rsp, 20);
-
-            if (ok) {
-              unsigned long ms = millis() - xferStart;
-              Serial.print(F("OK BLE_SERVE updated=1 ms=")); Serial.print(ms);
-              Serial.print(F(" bytes_tx=")); Serial.print(TOTAL_PARAMS * 4);
-              Serial.print(F(" bytes_rx=")); Serial.print(TOTAL_PARAMS * 4);
-              Serial.print(F(" new_sum=")); Serial.println(gotSum, 4);
-            } else {
-              Serial.print(F("ERR BLE_SERVE checksum_or_chunks rx="));
-              Serial.print(rxCount); Serial.print('/'); Serial.println(BLE_NUM_CHUNKS);
-            }
+            memcpy(&expectedDownSum, &cmd[8], sizeof(float));
+            finishDown = true;
           }
         }
       }
@@ -195,6 +175,34 @@ inline bool runBleServeOnce(GestureMLP &model, int nTrainSamples, unsigned long 
             rxSeen[seq] = true;
             rxCount++;
           }
+        }
+      }
+
+      // The final chunk and END_DOWN can both be pending in the same poll.
+      if (finishDown) {
+        float gotSum = bleWeightChecksum(blePeerFlat);
+        bool ok = (rxCount == BLE_NUM_CHUNKS) && (fabsf(gotSum - expectedDownSum) < 1e-2f);
+        if (ok) {
+          model.importWeights(blePeerFlat);
+          completed = true;
+        }
+
+        uint8_t rsp[20] = {0};
+        rsp[0] = ok ? FED_RSP_DOWN_OK : FED_RSP_DOWN_ERR;
+        memcpy(&rsp[8], &gotSum, sizeof(float));
+        fedCtrlChar.writeValue(rsp, 20);
+
+        if (ok) {
+          unsigned long ms = millis() - xferStart;
+          Serial.print(F("OK BLE_SERVE updated=1 ms=")); Serial.print(ms);
+          Serial.print(F(" bytes_tx=")); Serial.print(TOTAL_PARAMS * 4);
+          Serial.print(F(" bytes_rx=")); Serial.print(TOTAL_PARAMS * 4);
+          Serial.print(F(" new_sum=")); Serial.println(gotSum, 4);
+        } else {
+          Serial.print(F("ERR BLE_SERVE checksum_or_chunks rx="));
+          Serial.print(rxCount); Serial.print('/'); Serial.print(BLE_NUM_CHUNKS);
+          Serial.print(F(" got=")); Serial.print(gotSum, 4);
+          Serial.print(F(" exp=")); Serial.println(expectedDownSum, 4);
         }
       }
     }
@@ -213,6 +221,28 @@ inline bool runBleServeOnce(GestureMLP &model, int nTrainSamples, unsigned long 
 #else
 // ---- Central (Board 1 — On-MCU FedAvg Aggregator) ----
 static bool bleInitialized = false;
+
+inline bool writeBleControl(BLEDevice &peripheral, BLECharacteristic &ctrlChar, const uint8_t cmd[20]) {
+  if (ctrlChar.writeValue(cmd, 20)) return true;
+  Serial.print(F("ERR BLE_FEDAVG control_write_failed cmd=0x")); Serial.println(cmd[0], HEX);
+  peripheral.disconnect();
+  digitalWrite(LED_BUILTIN, LOW);
+  return false;
+}
+
+inline uint8_t readBleControlReply(BLEDevice &peripheral, BLECharacteristic &ctrlChar,
+                                   uint8_t rsp[20], uint8_t expected, uint8_t rejected = 0) {
+  // Read the stored response so it can still be recovered if a notification is missed.
+  unsigned long start = millis();
+  while (millis() - start < 3000UL && peripheral.connected()) {
+    if (ctrlChar.readValue(rsp, 20) == 20 &&
+        (rsp[0] == expected || (rejected && rsp[0] == rejected))) {
+      return rsp[0];
+    }
+    delay(30);
+  }
+  return 0;
+}
 
 inline bool initBleSubsystem() {
   if (bleInitialized) return true;
@@ -265,7 +295,6 @@ inline bool runBleFedAvgRound(GestureMLP &model, int nLocalSamples) {
     return false;
   }
 
-  ctrlChar.subscribe();
   upChar.subscribe();
   delay(80);
   BLE.poll();
@@ -274,31 +303,18 @@ inline bool runBleFedAvgRound(GestureMLP &model, int nLocalSamples) {
   // 1. Fetch peer metadata
   uint8_t cmd[20] = {0};
   cmd[0] = FED_CMD_META;
-  ctrlChar.writeValue(cmd, 20);
+  if (!writeBleControl(peripheral, ctrlChar, cmd)) return false;
 
-  uint16_t n2 = 0;
-  float expPeerSum = 0.0f;
-  bool gotMeta = false;
-  unsigned long t0 = millis();
-  while (millis() - t0 < 3000UL) {
-    BLE.poll();
-    if (ctrlChar.valueUpdated()) {
-      uint8_t rsp[20] = {0};
-      ctrlChar.readValue(rsp, 20);
-      if (rsp[0] == FED_RSP_META) {
-        n2 = (uint16_t)rsp[1] | ((uint16_t)rsp[2] << 8);
-        memcpy(&expPeerSum, &rsp[8], sizeof(float));
-        gotMeta = true;
-        break;
-      }
-    }
-  }
-  if (!gotMeta) {
+  uint8_t rsp[20] = {0};
+  if (!readBleControlReply(peripheral, ctrlChar, rsp, FED_RSP_META)) {
     Serial.println(F("ERR BLE_FEDAVG meta_timeout"));
     peripheral.disconnect();
     digitalWrite(LED_BUILTIN, LOW);
     return false;
   }
+  uint16_t n2 = (uint16_t)rsp[1] | ((uint16_t)rsp[2] << 8);
+  float expPeerSum = 0.0f;
+  memcpy(&expPeerSum, &rsp[8], sizeof(float));
 
   // 2. Pull 170 chunks from Board 2
   unsigned long tUp0 = millis();
@@ -360,13 +376,12 @@ inline bool runBleFedAvgRound(GestureMLP &model, int nLocalSamples) {
     bleLocalFlat[i] = alpha1 * bleLocalFlat[i] + alpha2 * blePeerFlat[i];
   }
   float aggSum = bleWeightChecksum(bleLocalFlat);
-  model.importWeights(bleLocalFlat);
 
   // 4. Push global weights back to Board 2
   unsigned long tDown0 = millis();
   memset(cmd, 0, 20);
   cmd[0] = FED_CMD_BEGIN_DOWN;
-  ctrlChar.writeValue(cmd, 20);
+  if (!writeBleControl(peripheral, ctrlChar, cmd)) return false;
 
   for (uint16_t seq = 0; seq < BLE_NUM_CHUNKS; seq++) {
     uint8_t pkt[20];
@@ -383,19 +398,9 @@ inline bool runBleFedAvgRound(GestureMLP &model, int nLocalSamples) {
   memset(cmd, 0, 20);
   cmd[0] = FED_CMD_END_DOWN;
   memcpy(&cmd[8], &aggSum, sizeof(float));
-  ctrlChar.writeValue(cmd, 20);
+  if (!writeBleControl(peripheral, ctrlChar, cmd)) return false;
 
-  bool downAck = false;
-  t0 = millis();
-  while (millis() - t0 < 3000UL) {
-    BLE.poll();
-    if (ctrlChar.valueUpdated()) {
-      uint8_t rsp[20] = {0};
-      ctrlChar.readValue(rsp, 20);
-      if (rsp[0] == FED_RSP_DOWN_OK) { downAck = true; break; }
-      if (rsp[0] == FED_RSP_DOWN_ERR) break;
-    }
-  }
+  uint8_t downReply = readBleControlReply(peripheral, ctrlChar, rsp, FED_RSP_DOWN_OK, FED_RSP_DOWN_ERR);
   unsigned long downMs = millis() - tDown0;
   unsigned long totalMs = millis() - tStart;
 
@@ -404,10 +409,18 @@ inline bool runBleFedAvgRound(GestureMLP &model, int nLocalSamples) {
   peripheral.disconnect();
   digitalWrite(LED_BUILTIN, LOW);
 
-  if (!downAck) {
-    Serial.println(F("ERR BLE_FEDAVG peer_downlink_ack_failed"));
+  if (downReply == FED_RSP_DOWN_ERR) {
+    float peerSum = 0.0f;
+    memcpy(&peerSum, &rsp[8], sizeof(float));
+    Serial.print(F("ERR BLE_FEDAVG peer_downlink_rejected got=")); Serial.print(peerSum, 4);
+    Serial.print(F(" exp=")); Serial.println(aggSum, 4);
     return false;
   }
+  if (downReply != FED_RSP_DOWN_OK) {
+    Serial.println(F("ERR BLE_FEDAVG peer_downlink_ack_timeout"));
+    return false;
+  }
+  model.importWeights(bleLocalFlat);
 
   Serial.print(F("OK BLE_FEDAVG n1=")); Serial.print(n1);
   Serial.print(F(" n2=")); Serial.print(n2);
