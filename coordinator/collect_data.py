@@ -85,7 +85,9 @@ def main() -> None:
     parser.add_argument("--per-class", type=int, default=10, help="Samples to collect per class")
     parser.add_argument("--reset-seconds", type=float, default=3.0,
                         help="Seconds to return to the starting position before each capture (default: 2)")
-    parser.add_argument("--out-dir", default=os.path.join("data", "raw"), help="Output directory for CSV archive")
+    raw_data_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "raw")
+    parser.add_argument("--out-dir", default=raw_data_dir,
+                        help="Output directory for CSV archive (default: repository data/raw)")
     args = parser.parse_args()
     if not math.isfinite(args.reset_seconds) or args.reset_seconds <= 0:
         parser.error("--reset-seconds must be a positive, finite number")

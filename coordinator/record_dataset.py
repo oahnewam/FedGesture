@@ -5,8 +5,9 @@ Records 5 gesture classes directly from an Arduino Nano 33 BLE Sense running
 firmware/fedgesture_node/fedgesture_node.ino:
   - TRAIN set: 20 samples/class x 5 classes = 100 samples -> <user>_<board>_train.csv
   - TEST  set: 10 samples/class x 5 classes =  50 samples -> <user>_<board>_test.csv
-All output CSV files are saved inside THIS folder (data_collection/) and are
-100% compatible with coordinator/load_dataset.py and experiments/eval_baselines.py.
+Output CSV files are saved under the repository's data/raw/ directory and are
+compatible with coordinator/load_dataset.py and experiments/eval_baselines.py.
+Replacing a class saves a new CSV in that directory.
 
 Usage (interactive - easiest):
     python record_dataset.py
@@ -41,6 +42,7 @@ except ImportError:
     sys.exit(1)
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+RAW_DATA_DIR = os.path.join(os.path.dirname(SCRIPT_DIR), "data", "raw")
 
 CLASSES = [
     (0, "Swipe_Left",   "水平干脆向左挥出 20-30 cm，停稳等灯灭后慢速回中位"),
@@ -102,11 +104,12 @@ def choose_port_interactive() -> str:
 
 
 def make_safe_csv_path(base_name: str) -> str:
-    path = os.path.join(SCRIPT_DIR, base_name)
+    os.makedirs(RAW_DATA_DIR, exist_ok=True)
+    path = os.path.join(RAW_DATA_DIR, base_name)
     if os.path.exists(path):
         stem, ext = os.path.splitext(base_name)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        path = os.path.join(SCRIPT_DIR, f"{stem}_{ts}{ext}")
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        path = os.path.join(RAW_DATA_DIR, f"{stem}_{ts}{ext}")
     return path
 
 
@@ -335,9 +338,11 @@ def replace_single_class_in_csv(
     count: int,
 ) -> None:
     if not os.path.isabs(csv_path) and not os.path.exists(csv_path):
-        alt = os.path.join(SCRIPT_DIR, csv_path)
-        if os.path.exists(alt):
-            csv_path = alt
+        for directory in (RAW_DATA_DIR, SCRIPT_DIR):
+            candidate = os.path.join(directory, csv_path)
+            if os.path.isfile(candidate):
+                csv_path = candidate
+                break
     if not os.path.exists(csv_path):
         print(f"ERROR: 找不到 CSV 文件: {csv_path}")
         sys.exit(1)
@@ -363,7 +368,7 @@ def replace_single_class_in_csv(
     cls_id, cls_name, tip = CLASSES[target_class]
     print("\n" + "#" * 64)
     print(f"  单类替换模式: 仅重录 Class {cls_id} ({cls_name}) 共 {count} 条 -> [{pool}]")
-    print(f"  目标文件: {csv_path}")
+    print(f"  源文件: {csv_path}")
     print(f"  已保留其他类别 {len(kept_rows)} 条，将替换原有的 {removed_n} 条 {cls_name}")
     print("#" * 64)
 
@@ -412,12 +417,13 @@ def replace_single_class_in_csv(
         print(f"  完成 {cls_name} ({len(new_rows)} 条，平均耗时 {avg_dur:.0f} ms)。")
 
         while True:
-            action = input("  按 [Enter] 合并写入 CSV | 输入 'u' 撤销重录最后1条 | 输入 'r' 整类重录: ").strip().lower()
+            action = input("  按 [Enter] 合并并另存 CSV | 输入 'u' 撤销重录最后1条 | 输入 'r' 整类重录: ").strip().lower()
             if action == "":
                 merged = kept_rows + new_rows
                 merged.sort(key=lambda r: int(r[5]))
-                save_rows(csv_path, merged)
-                print(f"\n已更新 {csv_path}（总计 {len(merged)} 条，其中 {cls_name}={len(new_rows)} 条）！")
+                output_path = make_safe_csv_path(os.path.basename(csv_path))
+                save_rows(output_path, merged)
+                print(f"\n已保存 {output_path}（总计 {len(merged)} 条，其中 {cls_name}={len(new_rows)} 条）！")
                 return
             elif action == "u" and new_rows:
                 send_cmd(ser, f"UNDO {pool}")
@@ -443,17 +449,23 @@ def replace_single_class_in_csv(
 
 
 def choose_csv_interactive() -> str:
-    csvs = sorted(f for f in os.listdir(SCRIPT_DIR) if f.lower().endswith(".csv"))
+    csvs = [
+        os.path.join(directory, name)
+        for directory in (RAW_DATA_DIR, SCRIPT_DIR)
+        if os.path.isdir(directory)
+        for name in sorted(os.listdir(directory))
+        if name.lower().endswith(".csv") and os.path.isfile(os.path.join(directory, name))
+    ]
     if not csvs:
-        return input("当前目录未找到 CSV，请手动输入 CSV 路径: ").strip().strip('"')
-    print("\n当前目录检测到以下 CSV 文件：")
-    for idx, name in enumerate(csvs):
-        print(f"  [{idx}] {name}")
-    choice = input("请选择要修改的 CSV 序号（或直接输入路径）[默认 0]: ").strip().strip('"')
+        return input("未找到 CSV，请手动输入 CSV 路径: ").strip().strip('"')
+    print("\n可选的 CSV 文件：")
+    for idx, path in enumerate(csvs):
+        print(f"  [{idx}] {path}")
+    choice = input("请选择源 CSV 序号（或直接输入路径）[默认 0]: ").strip().strip('"')
     if not choice:
-        return os.path.join(SCRIPT_DIR, csvs[0])
+        return csvs[0]
     if choice.isdigit() and 0 <= int(choice) < len(csvs):
-        return os.path.join(SCRIPT_DIR, csvs[int(choice)])
+        return csvs[int(choice)]
     return choice
 
 
@@ -473,7 +485,7 @@ def main() -> None:
     parser.add_argument("--count", type=int, default=None,
                         help="Number of samples to record when using --replace-class (default: 20 for TRAIN, 10 for TEST)")
     parser.add_argument("--csv", default=None,
-                        help="Path to existing CSV to update when using --replace-class")
+                        help="Source CSV for --replace-class (the result is saved as a new CSV)")
     args = parser.parse_args()
 
     print("================================================================")
@@ -485,7 +497,7 @@ def main() -> None:
     if args.replace_class is None and args.user is None and args.only == "both":
         print("\n请选择操作模式：")
         print("  [1] 录制完整数据集（每类 20 TRAIN + 10 TEST）")
-        print("  [2] 单独重录/替换已有 CSV 中的某一个动作（例如只改 4:Idle_Disturb）")
+        print("  [2] 单独重录已有 CSV 中的某一个动作并另存（例如 4:Idle_Disturb）")
         mode_sel = input("请输入选项 [1/2，默认 1]: ").strip()
         if mode_sel == "2":
             args.csv = choose_csv_interactive()
@@ -503,7 +515,7 @@ def main() -> None:
 
     if args.replace_class is not None:
         if not args.csv:
-            print("ERROR: 使用 --replace-class 时必须通过 --csv 指定要修改的 CSV 文件路径。")
+            print("ERROR: 使用 --replace-class 时必须通过 --csv 指定源 CSV 文件路径。")
             sys.exit(1)
         cnt = args.count if args.count is not None else (20 if args.pool == "TRAIN" else 10)
         print(f"\n正在连接 {port} @ {args.baud} baud...")
