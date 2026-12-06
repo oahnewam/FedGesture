@@ -1,0 +1,411 @@
+"""
+FedGesture One-Stop Dataset Recorder (20 TRAIN + 10 TEST per class)
+
+Records 5 gesture classes directly from an Arduino Nano 33 BLE Sense running
+firmware/fedgesture_node/fedgesture_node.ino:
+  - TRAIN set: 20 samples/class x 5 classes = 100 samples -> <user>_<board>_train.csv
+  - TEST  set: 10 samples/class x 5 classes =  50 samples -> <user>_<board>_test.csv
+All output CSV files are saved inside THIS folder (data_collection/) and are
+100% compatible with coordinator/load_dataset.py and experiments/eval_baselines.py.
+
+Usage (interactive - easiest):
+    python record_dataset.py
+
+Usage (CLI arguments):
+    python record_dataset.py --port COM5 --user userA --board board1
+    python record_dataset.py --port COM5 --user userB --board board2 --train-per-class 20 --test-per-class 10
+    python record_dataset.py --port COM5 --user userA --board board1 --only test
+"""
+
+import argparse
+import csv
+import os
+import re
+import sys
+import time
+from datetime import datetime
+from typing import List, Optional, Tuple
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+try:
+    import serial
+    from serial.tools import list_ports
+except ImportError:
+    print("ERROR: pyserial is not installed.")
+    print("Install it first via:  pip install pyserial")
+    sys.exit(1)
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+CLASSES = [
+    (0, "Swipe_Left",   "水平干脆向左挥出 20-30 cm，停稳等灯灭后慢速回中位"),
+    (1, "Swipe_Right",  "水平干脆向右挥出 20-30 cm，停稳等灯灭后慢速回中位"),
+    (2, "Circle",       "空中顺时针利落画完整一圈（约 1.0-1.4 s）并停稳"),
+    (3, "Flip_Shake",   "原地绕小臂轴快速翻腕 180° 再翻回正面（力度适中）"),
+    (4, "Idle_Disturb", "轻度日常干扰：轻拿、轻放、小幅调姿（切忌大幅甩动！）"),
+]
+
+SAMPLE_RE = re.compile(
+    r"^SAMPLE\s+pool=(\w+)\s+class=(\d+)\s+count=(\d+)\s+dur=(\d+)\s+frames=(\d+)\s+feat=(.+)$"
+)
+
+CSV_HEADER = [
+    "timestamp", "user", "board", "session", "pool",
+    "class_id", "class_name", "dur_ms", "frames"
+] + [f"f{i}" for i in range(36)]
+
+
+def send_cmd(ser: serial.Serial, cmd: str) -> None:
+    ser.write((cmd.strip() + "\n").encode("utf-8"))
+    ser.flush()
+
+
+def wait_for_prefix(ser: serial.Serial, prefixes: List[str], timeout: float = 8.0) -> Tuple[Optional[str], List[str]]:
+    deadline = time.time() + timeout
+    lines: List[str] = []
+    while time.time() < deadline:
+        raw = ser.readline().decode("utf-8", errors="ignore").strip()
+        if not raw:
+            continue
+        lines.append(raw)
+        if any(raw.startswith(p) for p in prefixes):
+            return raw, lines
+    return None, lines
+
+
+def choose_port_interactive() -> str:
+    ports = list(list_ports.comports())
+    if not ports:
+        return input("未检测到串口，请手动输入 COM 口（如 COM5）: ").strip()
+
+    print("\n检测到以下可用串口：")
+    default_idx = 0
+    for idx, p in enumerate(ports):
+        mark = ""
+        desc_l = (p.description or "").lower()
+        if "arduino" in desc_l or "nano" in desc_l or "usb serial" in desc_l:
+            default_idx = idx
+            mark = "  <-- 推荐"
+        print(f"  [{idx}] {p.device} — {p.description}{mark}")
+
+    choice = input(f"请选择序号或直接输入端口名 [默认 {ports[default_idx].device}]: ").strip()
+    if not choice:
+        return ports[default_idx].device
+    if choice.isdigit() and 0 <= int(choice) < len(ports):
+        return ports[int(choice)].device
+    return choice
+
+
+def make_safe_csv_path(base_name: str) -> str:
+    path = os.path.join(SCRIPT_DIR, base_name)
+    if os.path.exists(path):
+        stem, ext = os.path.splitext(base_name)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = os.path.join(SCRIPT_DIR, f"{stem}_{ts}{ext}")
+    return path
+
+
+def save_rows(csv_path: str, rows: List[list]) -> None:
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(CSV_HEADER)
+        writer.writerows(rows)
+
+
+def flush_keyboard() -> None:
+    if msvcrt is not None:
+        while msvcrt.kbhit():
+            msvcrt.getch()
+
+
+def capture_one_sample(
+    ser: serial.Serial,
+    cls_id: int,
+    pool: str,
+    allow_live_undo: bool = False,
+) -> Tuple[str, Optional[Tuple[int, int, int, List[float]]]]:
+    """
+    Returns ("OK", (pool_total, dur_ms, frames, feats)),
+            ("UNDO", None) if user pressed 'u' before performing next gesture,
+            or ("ERR", None) on board error.
+    """
+    send_cmd(ser, f"COLLECT {cls_id} {pool}")
+    ready, _ = wait_for_prefix(ser, ["READY_CAPTURE", "ERR"], timeout=3.0)
+    if not ready or ready.startswith("ERR"):
+        print(f"\n  [Board Error] {ready}")
+        return "ERR", None
+
+    flush_keyboard()
+    sample_line = None
+    while True:
+        if allow_live_undo and msvcrt is not None and msvcrt.kbhit():
+            ch = msvcrt.getch()
+            if ch in (b"u", b"U"):
+                send_cmd(ser, "STOP")
+                wait_for_prefix(ser, ["OK STOP"], timeout=2.0)
+                return "UNDO", None
+
+        raw = ser.readline().decode("utf-8", errors="ignore").strip()
+        if not raw:
+            continue
+        if raw.startswith("SAMPLE "):
+            sample_line = raw
+        elif raw.startswith("OK SAMPLE"):
+            break
+        elif raw.startswith("ERR "):
+            print(f"\n  [Board Error] {raw}")
+            return "ERR", None
+
+    if not sample_line:
+        return "ERR", None
+
+    m = SAMPLE_RE.match(sample_line)
+    if not m:
+        print(f"\n  [Parse Warning] {sample_line}")
+        return "ERR", None
+
+    _, _, cnt_str, dur_str, frames_str, feat_str = m.groups()
+    feats = [float(x) for x in feat_str.split(",")]
+    if len(feats) != 36:
+        print(f"\n  [Parse Warning] expected 36 features, got {len(feats)}")
+        return "ERR", None
+
+    return "OK", (int(cnt_str), int(dur_str), int(frames_str), feats)
+
+
+def record_split(
+    ser: serial.Serial,
+    user: str,
+    board: str,
+    pool: str,
+    session_label: str,
+    per_class: int,
+    csv_path: str,
+) -> List[list]:
+    print("\n" + "#" * 64)
+    print(f"  开始录制 [{pool}] 集：每类 {per_class} 条（共 {per_class * len(CLASSES)} 条）")
+    print(f"  输出文件：{csv_path}")
+    print("#" * 64)
+
+    send_cmd(ser, f"CLEAR {pool}")
+    clr_resp, _ = wait_for_prefix(ser, ["OK CLEAR", "ERR"], timeout=3.0)
+    print(f"板端清空 [{pool}] 池: {clr_resp}")
+
+    all_rows: List[list] = []
+
+    for cls_id, cls_name, tip in CLASSES:
+        while True:
+            print("\n" + "-" * 64)
+            print(f"类别 {cls_id}: {cls_name}  |  目标 {per_class} 条 -> [{pool}]")
+            print(f"动作规范: {tip}")
+            if pool == "TRAIN" and per_class >= 16:
+                half = per_class // 2
+                print(f"多握姿建议: 前 {half} 条用常规平握，后 {per_class - half} 条可略微倾斜自然握姿。")
+            cmd = input("准备好后按 [Enter] 开始本类录制（输入 skip 跳过本类）: ").strip().lower()
+            if cmd == "skip":
+                break
+
+            cls_rows: List[list] = []
+            durs: List[int] = []
+            aborted = False
+
+            if msvcrt is not None:
+                print("  [提示] 录制中途如刚那条录错，在挥下一条前直接按键盘 'u' 键（免回车）即可立刻撤回！")
+
+            k = 1
+            while k <= per_class:
+                if pool == "TRAIN" and per_class >= 16 and k == (per_class // 2) + 1:
+                    print(f"  >>> 已完成前半段 ({k - 1}/{per_class})，可稍微调整握持倾角后继续 <<<")
+
+                print(f"  [{cls_name}] {k:02d}/{per_class} -> 请做动作 (或按 u 撤回上一条)...", end="", flush=True)
+                status, res = capture_one_sample(ser, cls_id, pool, allow_live_undo=(len(cls_rows) > 0))
+                if status == "UNDO":
+                    send_cmd(ser, f"UNDO {pool}")
+                    undo_resp, _ = wait_for_prefix(ser, ["OK UNDO", "ERR"], timeout=3.0)
+                    cls_rows.pop()
+                    durs.pop()
+                    k -= 1
+                    print(f"\n  <<< 已撤回第 {k:02d} 条 ({undo_resp})，请重录该条！>>>")
+                    continue
+                if status != "OK" or res is None:
+                    aborted = True
+                    break
+                pool_total, dur_ms, frames, feats = res
+                durs.append(dur_ms)
+                print(f" OK (dur={dur_ms}ms, frames={frames}, board_{pool.lower()}={pool_total})")
+
+                cls_rows.append([
+                    datetime.now().isoformat(timespec="seconds"),
+                    user, board, session_label, pool,
+                    cls_id, cls_name, dur_ms, frames
+                ] + feats)
+                k += 1
+
+            if aborted:
+                print("  本类录制中断，正在清理本类已录样本...")
+                send_cmd(ser, f"CLEAR_CLASS {cls_id} {pool}")
+                wait_for_prefix(ser, ["OK CLEAR_CLASS", "ERR"], timeout=3.0)
+                continue
+
+            avg_dur = sum(durs) / len(durs) if durs else 0.0
+            print(f"  完成 {cls_name} ({len(cls_rows)} 条，平均耗时 {avg_dur:.0f} ms)。")
+
+            while True:
+                action = input("  按 [Enter] 保存并继续下一类 | 输入 'u' 撤销重录最后1条 | 输入 'r' 整类重录: ").strip().lower()
+                if action == "":
+                    all_rows.extend(cls_rows)
+                    save_rows(csv_path, all_rows)
+                    print(f"  已实时写入磁盘 ({len(all_rows)} 条) -> {os.path.basename(csv_path)}")
+                    break
+                elif action == "u" and cls_rows:
+                    send_cmd(ser, f"UNDO {pool}")
+                    undo_resp, _ = wait_for_prefix(ser, ["OK UNDO", "ERR"], timeout=3.0)
+                    cls_rows.pop()
+                    durs.pop()
+                    print(f"  已撤销最后 1 条 ({undo_resp})，请重做最后 1 次 [{cls_name}]...", end="", flush=True)
+                    st2, res = capture_one_sample(ser, cls_id, pool, allow_live_undo=False)
+                    if st2 == "OK" and res is not None:
+                        pool_total, dur_ms, frames, feats = res
+                        durs.append(dur_ms)
+                        cls_rows.append([
+                            datetime.now().isoformat(timespec="seconds"),
+                            user, board, session_label, pool,
+                            cls_id, cls_name, dur_ms, frames
+                        ] + feats)
+                        print(f" 重录 OK (dur={dur_ms}ms, frames={frames})")
+                elif action == "r":
+                    send_cmd(ser, f"CLEAR_CLASS {cls_id} {pool}")
+                    clr_c, _ = wait_for_prefix(ser, ["OK CLEAR_CLASS", "ERR"], timeout=3.0)
+                    print(f"  已清空板端 {cls_name} ({clr_c})，准备重新录制本类...")
+                    break
+                else:
+                    print("  无效输入，请按 Enter / 输入 u / 输入 r。")
+
+            if action == "":
+                break
+
+    return all_rows
+
+
+def quick_board_verify(ser: serial.Serial) -> None:
+    print("\n" + "=" * 64)
+    print("  正在用刚录好的数据在 Arduino 板上从零训练并验证质量...")
+    print("=" * 64)
+
+    send_cmd(ser, "INIT 42")
+    init_r, _ = wait_for_prefix(ser, ["OK INIT"], timeout=3.0)
+    print(f"  {init_r}")
+
+    send_cmd(ser, "EVAL")
+    pre_eval, _ = wait_for_prefix(ser, ["OK EVAL", "ERR"], timeout=5.0)
+    print(f"  [训练前随机权重] {pre_eval}")
+
+    send_cmd(ser, "TRAIN 60 0.05")
+    deadline = time.time() + 30.0
+    while time.time() < deadline:
+        line = ser.readline().decode("utf-8", errors="ignore").strip()
+        if not line:
+            continue
+        if line.startswith("EPOCH ") or line.startswith("OK TRAIN") or line.startswith("ERR "):
+            print(f"  {line}")
+            if line.startswith("OK TRAIN") or line.startswith("ERR "):
+                break
+
+    send_cmd(ser, "EVAL")
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        line = ser.readline().decode("utf-8", errors="ignore").strip()
+        if not line:
+            continue
+        print(f"  {line}")
+        if line.strip().startswith("4:"):
+            break
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Record 20 TRAIN + 10 TEST gestures per class into data_collection/.")
+    parser.add_argument("--port", default=None, help="Serial port (e.g., COM5). Prompts if omitted.")
+    parser.add_argument("--baud", type=int, default=115200, help="Serial baud rate")
+    parser.add_argument("--user", default=None, help="User ID (e.g., userA, userB, userC_unseen)")
+    parser.add_argument("--board", default=None, help="Board ID (e.g., board1, board2)")
+    parser.add_argument("--train-per-class", type=int, default=20, help="TRAIN samples per class (default: 20)")
+    parser.add_argument("--test-per-class", type=int, default=10, help="TEST samples per class (default: 10)")
+    parser.add_argument("--only", choices=["both", "train", "test"], default="both", help="Which split(s) to record")
+    args = parser.parse_args()
+
+    print("================================================================")
+    print("  FedGesture 数据集录制工具（默认每类 20 TRAIN + 10 TEST）")
+    print("  注意：运行前请确保已关闭 Arduino IDE 的 Serial Monitor！")
+    print("================================================================")
+
+    port = args.port or choose_port_interactive()
+    user = args.user or (input("请输入录制用户代号（如 userA / userB）[默认 userA]: ").strip() or "userA")
+    board = args.board or (input("请输入板子编号（如 board1 / board2）[默认 board1]: ").strip() or "board1")
+
+    print(f"\n正在连接 {port} @ {args.baud} baud...")
+    ser = serial.Serial(port, args.baud, timeout=0.08)
+    time.sleep(1.5)
+    ser.reset_input_buffer()
+
+    try:
+        send_cmd(ser, "PING")
+        pong, _ = wait_for_prefix(ser, ["OK PONG"], timeout=5.0)
+        if not pong:
+            print("ERROR: 板子未响应 PING。请确认已烧录最新版 fedgesture_node.ino 且已关闭 Serial Monitor。")
+            sys.exit(1)
+        print(f"连接成功: {pong}")
+
+        cal_ans = input("是否现在平放板子 2 秒校准陀螺仪零偏？[Y/n]: ").strip().lower()
+        if cal_ans != "n":
+            print("请保持板子平放静止 ~2 秒...")
+            send_cmd(ser, "CAL")
+            cal_r, _ = wait_for_prefix(ser, ["OK CAL"], timeout=8.0)
+            print(f"校准完成: {cal_r}")
+
+        train_rows: List[list] = []
+        test_rows: List[list] = []
+        train_csv = make_safe_csv_path(f"{user}_{board}_train.csv")
+        test_csv = make_safe_csv_path(f"{user}_{board}_test.csv")
+
+        if args.only in ("both", "train"):
+            train_rows = record_split(
+                ser, user, board, "TRAIN", "train_s1", args.train_per_class, train_csv
+            )
+
+        if args.only in ("both", "test"):
+            if args.only == "both":
+                print("\n" + "!" * 64)
+                print("  【防数据泄漏关键步骤】")
+                print("  请先将板子放下休息 5 秒，再自然重新拿起，然后开始录制独立 TEST 集！")
+                print("!" * 64)
+                input("放下并重新握好板子后，按 [Enter] 继续录制 TEST 集...")
+            test_rows = record_split(
+                ser, user, board, "TEST", "test_s2", args.test_per_class, test_csv
+            )
+
+        print("\n" + "=" * 64)
+        print("  录制完成汇总")
+        if train_rows:
+            print(f"  TRAIN ({len(train_rows)} 条) -> {train_csv}")
+        if test_rows:
+            print(f"  TEST  ({len(test_rows)} 条) -> {test_csv}")
+        print("=" * 64)
+
+        if train_rows and test_rows:
+            verify_ans = input("\n是否立刻在板上从零训练 (TRAIN 60 0.05) 检验刚录好的数据集质量？[Y/n]: ").strip().lower()
+            if verify_ans != "n":
+                quick_board_verify(ser)
+
+    except KeyboardInterrupt:
+        print("\n[已中断] 已完成类别的数据均已实时保存到 CSV。")
+    finally:
+        send_cmd(ser, "STOP")
+        ser.close()
+
+
+if __name__ == "__main__":
+    main()
