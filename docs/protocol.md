@@ -26,6 +26,16 @@ This document defines the interface between `firmware/fedgesture_node/` (Arduino
 | `LIVE_ON` / `LIVE_OFF` | Toggle real-time gesture prediction stream | `PRED class=<c> name=<name> conf=<pct> infer_us=<us> probs=<5 floats>` |
 | `GET_WEIGHTS` | Export flattened `float32` weights (`W1, b1, W2, b2`) + `n_train` | `WEIGHTS_BEGIN n=<n_train> len=677` -> 43 lines (16 floats/line) -> `WEIGHTS_END sum=<checksum>` |
 | `SET_WEIGHTS` | Load aggregated global `float32` weights from coordinator | `READY_WEIGHTS` -> host sends 677 floats -> `OK SET_WEIGHTS len=677 sum=<checksum>` |
+| `WEIGHT_SUM` | *(BLE node)* Print weighted checksum of current local model | `OK WEIGHT_SUM sum=<checksum>` |
+| `BLE_SERVE` | *(BLE Board 2 / Peripheral)* Advertise and wait for 1 BLE FedAvg sync | `OK BLE_SERVE updated=1 ms=<t> bytes_tx=2708 bytes_rx=2708 new_sum=<checksum>` |
+| `BLE_FEDAVG` | *(BLE Board 1 / Central)* Pull Board 2 via BLE, run on-MCU FedAvg, push global weights back | `OK BLE_FEDAVG n1=<n1> n2=<n2> up_ms=<u> down_ms=<d> total_ms=<t> retries=<r> bytes=5416 global_sum=<checksum>` |
+| `BLE_WORKER [R] [E] [lr] [seed]` | *(BLE Board 2)* Autonomous multi-round BLE FL loop (default `5 10 0.05 42`) | Per-round `FED_ROUND r=<r> ...` + `OK FED_DONE role=WORKER ...` |
+| `BLE_MASTER [R] [E] [lr] [seed]` | *(BLE Board 1)* Autonomous multi-round BLE FL loop with auto-retry | Per-round `FED_ROUND r=<r> ...` + `OK FED_DONE role=MASTER ...` |
+| `WEIGHT_SUM` | Print checksum of current on-device weights | `OK WEIGHT_SUM sum=<checksum>` |
+| `BLE_SERVE` *(Board 2)* | Advertise & complete 1 wireless BLE FedAvg exchange with Board 1 | `OK BLE_SERVE updated=1 ms=<t> bytes_tx=2708 bytes_rx=2708 new_sum=<checksum>` |
+| `BLE_FEDAVG` *(Board 1)* | Scan Board 2, pull 2.71 KB over BLE, run on-MCU FedAvg, push back | `OK BLE_FEDAVG n1=<n1> n2=<n2> up_ms=<t1> down_ms=<t2> total_ms=<t> retries=<r> bytes=5416 global_sum=<checksum>` |
+| `BLE_WORKER [R] [E] [lr] [seed]` *(Board 2)* | Auto multi-round BLE FL (`INIT -> [TRAIN -> EVAL -> BLE_SERVE -> EVAL] x R`) | `FED_ROUND r=<0..R> ...` -> `OK FED_DONE ...` |
+| `BLE_MASTER [R] [E] [lr] [seed]` *(Board 1)* | Auto multi-round BLE FL (`INIT -> [TRAIN -> EVAL -> BLE_FEDAVG -> EVAL] x R`) | `FED_ROUND r=<0..R> ...` -> `OK FED_DONE ...` |
 
 ## Weight Vector Layout (677 float32 = 2,708 bytes)
 1. `W1[16][36]` (576 floats, row-major)

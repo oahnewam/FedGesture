@@ -21,7 +21,7 @@
 // =========================================================================
 // CHANGE THIS FOR EACH BOARD:  1 = Board 1 (Central), 0 = Board 2 (Peripheral)
 // =========================================================================
-#define NODE_ROLE_CENTRAL 1
+#define NODE_ROLE_CENTRAL 0
 
 #include <Arduino_LSM9DS1.h>
 #include <math.h>
@@ -128,10 +128,13 @@ static void printHelp() {
   Serial.println(F("  EVAL                        -> Accuracy, Macro-F1, FAR, infer_us, 5x5 CM"));
   Serial.println(F("  LIVE_ON / LIVE_OFF          -> Real-time gesture inference"));
 #if NODE_ROLE_CENTRAL == 1
-  Serial.println(F("  BLE_FEDAVG                  -> Pull Board 2 via BLE, run FedAvg, push back"));
+  Serial.println(F("  BLE_FEDAVG                  -> Run 1 BLE FedAvg sync round with Board 2"));
+  Serial.println(F("  BLE_MASTER [R] [E] [lr] [s] -> Auto multi-round BLE FL (default 5 10 0.05 42)"));
 #else
-  Serial.println(F("  BLE_SERVE                   -> Advertise & wait for Board 1 BLE FedAvg sync"));
+  Serial.println(F("  BLE_SERVE                   -> Advertise & wait for 1 BLE FedAvg sync"));
+  Serial.println(F("  BLE_WORKER [R] [E] [lr] [s] -> Auto multi-round BLE FL (default 5 10 0.05 42)"));
 #endif
+  Serial.println(F("  WEIGHT_SUM                  -> Print current model weight checksum"));
   Serial.println(F("========================================================"));
 }
 
@@ -171,10 +174,19 @@ static void calibrateIMU() {
   Serial.println(gBiasZ, 2);
 }
 
-static void evaluateOnTestPool() {
+struct EvalMetrics {
+  bool valid;
+  float accPct;
+  float macroF1;
+  float farPct;
+  float avgInferUs;
+};
+
+static EvalMetrics evaluateOnTestPool(bool verboseMatrix = true) {
+  EvalMetrics em = {false, 0.0f, 0.0f, 0.0f, 0.0f};
   if (testCount == 0) {
-    Serial.println(F("ERR EVAL test_pool_empty"));
-    return;
+    if (verboseMatrix) Serial.println(F("ERR EVAL test_pool_empty"));
+    return em;
   }
 
   int cm[NUM_CLASSES][NUM_CLASSES] = {{0}};
@@ -216,6 +228,12 @@ static void evaluateOnTestPool() {
   float accPct = 100.0f * (float)correct / (float)testCount;
   float farPct = (disturbTotal > 0) ? (100.0f * (float)disturbFalseAct / (float)disturbTotal) : 0.0f;
 
+  em.valid = true;
+  em.accPct = accPct;
+  em.macroF1 = macroF1;
+  em.farPct = farPct;
+  em.avgInferUs = avgInferUs;
+
   Serial.print(F("OK EVAL acc=")); Serial.print(accPct, 2);
   Serial.print(F(" macro_f1=")); Serial.print(macroF1, 4);
   Serial.print(F(" far=")); Serial.print(farPct, 2);
@@ -230,14 +248,107 @@ static void evaluateOnTestPool() {
   }
   Serial.println();
 
-  Serial.println(F("CM (rows=True 0..4, cols=Pred 0..4):"));
-  for (int r = 0; r < NUM_CLASSES; r++) {
-    Serial.print(F("  ")); Serial.print(r); Serial.print(':');
-    for (int c = 0; c < NUM_CLASSES; c++) {
-      Serial.print('\t'); Serial.print(cm[r][c]);
+  if (verboseMatrix) {
+    Serial.println(F("CM (rows=True 0..4, cols=Pred 0..4):"));
+    for (int r = 0; r < NUM_CLASSES; r++) {
+      Serial.print(F("  ")); Serial.print(r); Serial.print(':');
+      for (int c = 0; c < NUM_CLASSES; c++) {
+        Serial.print('\t'); Serial.print(cm[r][c]);
+      }
+      Serial.println();
     }
-    Serial.println();
   }
+  return em;
+}
+
+static float currentWeightChecksum() {
+  model.exportWeights(bleLocalFlat);
+  return bleWeightChecksum(bleLocalFlat);
+}
+
+static void runAutoBleFederated(int rounds, int localEpochs, float lr, uint32_t seed) {
+  if (trainCount < NUM_CLASSES) {
+    Serial.println(F("ERR AUTO_BLE_FL not_enough_train_samples"));
+    return;
+  }
+
+  model.initRandom(seed);
+  float initSum = currentWeightChecksum();
+  Serial.print(F("FED_START role="));
+  Serial.print(NODE_ROLE_CENTRAL ? F("MASTER") : F("WORKER"));
+  Serial.print(F(" rounds=")); Serial.print(rounds);
+  Serial.print(F(" epochs=")); Serial.print(localEpochs);
+  Serial.print(F(" lr=")); Serial.print(lr, 4);
+  Serial.print(F(" seed=")); Serial.print(seed);
+  Serial.print(F(" n_train=")); Serial.print(trainCount);
+  Serial.print(F(" n_test=")); Serial.print(testCount);
+  Serial.print(F(" init_sum=")); Serial.println(initSum, 4);
+
+  EvalMetrics m0 = evaluateOnTestPool(false);
+  Serial.print(F("FED_ROUND r=0 role="));
+  Serial.print(NODE_ROLE_CENTRAL ? F("MASTER") : F("WORKER"));
+  Serial.print(F(" pre_acc=")); Serial.print(m0.accPct, 2);
+  Serial.print(F(" post_acc=")); Serial.print(m0.accPct, 2);
+  Serial.print(F(" post_f1=")); Serial.print(m0.macroF1, 4);
+  Serial.print(F(" post_far=")); Serial.print(m0.farPct, 2);
+  Serial.print(F(" train_ms=0 dw=0.0000 loss=0.0000 sum="));
+  Serial.println(initSum, 4);
+
+  for (int r = 1; r <= rounds; r++) {
+    Serial.print(F("\n--- [BLE FL Round ")); Serial.print(r);
+    Serial.print('/'); Serial.print(rounds); Serial.println(F("] ---"));
+
+    // 1. Local on-device training from current shared weights
+    TrainResult tr = model.trainEpochs(
+        trainX, trainY, trainCount,
+        localEpochs, lr, DEFAULT_MOMENTUM, DEFAULT_WEIGHT_DECAY, DEFAULT_BATCH_SIZE,
+        arduinoMillis, onEpochProgress);
+
+    EvalMetrics preEval = evaluateOnTestPool(false);
+
+    // 2. Board-to-board BLE FedAvg synchronization (with retry on Central)
+    bool synced = false;
+#if NODE_ROLE_CENTRAL == 1
+    delay(400); // Give Peripheral a brief head start to begin advertising
+    for (int attempt = 1; attempt <= 3 && !synced; attempt++) {
+      if (attempt > 1) {
+        Serial.print(F("BLE_RETRY attempt=")); Serial.println(attempt);
+        delay(800);
+      }
+      synced = runBleFedAvgRound(model, trainCount);
+    }
+#else
+    synced = runBleServeOnce(model, trainCount, 60000UL);
+#endif
+
+    if (!synced) {
+      Serial.print(F("ERR FED_ABORTED round=")); Serial.println(r);
+      return;
+    }
+
+    // 3. Evaluate aggregated global model on local held-out TEST set
+    EvalMetrics postEval = evaluateOnTestPool(r == rounds);
+    float gSum = currentWeightChecksum();
+
+    Serial.print(F("FED_ROUND r=")); Serial.print(r);
+    Serial.print(F(" role=")); Serial.print(NODE_ROLE_CENTRAL ? F("MASTER") : F("WORKER"));
+    Serial.print(F(" pre_acc=")); Serial.print(preEval.accPct, 2);
+    Serial.print(F(" post_acc=")); Serial.print(postEval.accPct, 2);
+    Serial.print(F(" post_f1=")); Serial.print(postEval.macroF1, 4);
+    Serial.print(F(" post_far=")); Serial.print(postEval.farPct, 2);
+    Serial.print(F(" train_ms=")); Serial.print(tr.elapsedMs);
+    Serial.print(F(" dw=")); Serial.print(tr.weightDeltaNorm, 4);
+    Serial.print(F(" loss=")); Serial.print(tr.finalLoss, 4);
+    Serial.print(F(" sum=")); Serial.println(gSum, 4);
+
+    // Brief pause between rounds so both boards finish disconnecting cleanly
+    delay(NODE_ROLE_CENTRAL ? 500 : 200);
+  }
+
+  Serial.print(F("OK FED_DONE role="));
+  Serial.print(NODE_ROLE_CENTRAL ? F("MASTER") : F("WORKER"));
+  Serial.print(F(" rounds=")); Serial.print(rounds);
+  Serial.print(F(" final_sum=")); Serial.println(currentWeightChecksum(), 4);
 }
 
 static bool parsePoolToken(const char* tok, bool &isTest) {
@@ -447,18 +558,51 @@ static void processCommand(char* line) {
     } else {
       Serial.println(F("ERR SET_WEIGHTS timeout"));
     }
+  } else if (strcmp(cmd, "WEIGHT_SUM") == 0) {
+    Serial.print(F("OK WEIGHT_SUM sum="));
+    Serial.println(currentWeightChecksum(), 4);
   }
 #if NODE_ROLE_CENTRAL == 1
   else if (strcmp(cmd, "BLE_FEDAVG") == 0) {
     nodeState = STATE_IDLE;
     capturing = false;
     runBleFedAvgRound(model, trainCount);
+  } else if (strcmp(cmd, "BLE_MASTER") == 0) {
+    nodeState = STATE_IDLE;
+    capturing = false;
+    char* rTok = strtok(nullptr, " \t");
+    char* eTok = strtok(nullptr, " \t");
+    char* lTok = strtok(nullptr, " \t");
+    char* sTok = strtok(nullptr, " \t");
+    int rounds = rTok ? atoi(rTok) : 5;
+    int epochs = eTok ? atoi(eTok) : 10;
+    float lr = lTok ? (float)atof(lTok) : DEFAULT_LR;
+    uint32_t seed = sTok ? (uint32_t)strtoul(sTok, nullptr, 10) : 42UL;
+    if (rounds < 1) rounds = 1;
+    if (epochs < 1) epochs = 1;
+    if (lr <= 0.0f) lr = DEFAULT_LR;
+    runAutoBleFederated(rounds, epochs, lr, seed);
   }
 #else
   else if (strcmp(cmd, "BLE_SERVE") == 0) {
     nodeState = STATE_IDLE;
     capturing = false;
     runBleServeOnce(model, trainCount, 60000UL);
+  } else if (strcmp(cmd, "BLE_WORKER") == 0) {
+    nodeState = STATE_IDLE;
+    capturing = false;
+    char* rTok = strtok(nullptr, " \t");
+    char* eTok = strtok(nullptr, " \t");
+    char* lTok = strtok(nullptr, " \t");
+    char* sTok = strtok(nullptr, " \t");
+    int rounds = rTok ? atoi(rTok) : 5;
+    int epochs = eTok ? atoi(eTok) : 10;
+    float lr = lTok ? (float)atof(lTok) : DEFAULT_LR;
+    uint32_t seed = sTok ? (uint32_t)strtoul(sTok, nullptr, 10) : 42UL;
+    if (rounds < 1) rounds = 1;
+    if (epochs < 1) epochs = 1;
+    if (lr <= 0.0f) lr = DEFAULT_LR;
+    runAutoBleFederated(rounds, epochs, lr, seed);
   }
 #endif
   else {
