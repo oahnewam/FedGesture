@@ -8,6 +8,7 @@ firmware/fedgesture_node/fedgesture_node.ino:
 Output CSV files are saved under the repository's data/raw/ directory and are
 compatible with coordinator/load_dataset.py and experiments/eval_baselines.py.
 Replacing a class saves a new CSV in that directory.
+Each capture starts after a reset interval (3 seconds by default).
 
 Usage (interactive - easiest):
     python record_dataset.py
@@ -21,6 +22,7 @@ Usage (CLI arguments):
 
 import argparse
 import csv
+import math
 import os
 import re
 import sys
@@ -43,6 +45,7 @@ except ImportError:
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 RAW_DATA_DIR = os.path.join(os.path.dirname(SCRIPT_DIR), "data", "raw")
+DEFAULT_RESET_SECONDS = 3.0
 
 CLASSES = [
     (0, "Swipe_Left",   "水平干脆向左挥出 20-30 cm，停稳等灯灭后慢速回中位"),
@@ -126,32 +129,47 @@ def flush_keyboard() -> None:
             msvcrt.getch()
 
 
+def undo_pressed() -> bool:
+    return msvcrt is not None and msvcrt.kbhit() and msvcrt.getch() in (b"u", b"U")
+
+
 def capture_one_sample(
     ser: serial.Serial,
     cls_id: int,
     pool: str,
     allow_live_undo: bool = False,
+    *,
+    reset_seconds: float = DEFAULT_RESET_SECONDS,
 ) -> Tuple[str, Optional[Tuple[int, int, int, List[float]]]]:
     """
     Returns ("OK", (pool_total, dur_ms, frames, feats)),
             ("UNDO", None) if user pressed 'u' before performing next gesture,
             or ("ERR", None) on board error.
     """
+    flush_keyboard()
+    print(f"  请回到起始姿势并停稳（{reset_seconds:g} 秒）...", flush=True)
+    if allow_live_undo and msvcrt is not None:
+        deadline = time.monotonic() + reset_seconds
+        while (remaining := deadline - time.monotonic()) > 0:
+            if undo_pressed():
+                return "UNDO", None
+            time.sleep(min(remaining, 0.05))
+    else:
+        time.sleep(reset_seconds)
+
     send_cmd(ser, f"COLLECT {cls_id} {pool}")
     ready, _ = wait_for_prefix(ser, ["READY_CAPTURE", "ERR"], timeout=3.0)
     if not ready or ready.startswith("ERR"):
         print(f"\n  [Board Error] {ready}")
         return "ERR", None
 
-    flush_keyboard()
+    print("  现在做动作...", end="", flush=True)
     sample_line = None
     while True:
-        if allow_live_undo and msvcrt is not None and msvcrt.kbhit():
-            ch = msvcrt.getch()
-            if ch in (b"u", b"U"):
-                send_cmd(ser, "STOP")
-                wait_for_prefix(ser, ["OK STOP"], timeout=2.0)
-                return "UNDO", None
+        if allow_live_undo and undo_pressed():
+            send_cmd(ser, "STOP")
+            wait_for_prefix(ser, ["OK STOP"], timeout=2.0)
+            return "UNDO", None
 
         raw = ser.readline().decode("utf-8", errors="ignore").strip()
         if not raw:
@@ -189,6 +207,8 @@ def record_split(
     session_label: str,
     per_class: int,
     csv_path: str,
+    *,
+    reset_seconds: float = DEFAULT_RESET_SECONDS,
 ) -> List[list]:
     print("\n" + "#" * 64)
     print(f"  开始录制 [{pool}] 集：每类 {per_class} 条（共 {per_class * len(CLASSES)} 条）")
@@ -225,8 +245,10 @@ def record_split(
                 if pool == "TRAIN" and per_class >= 16 and k == (per_class // 2) + 1:
                     print(f"  >>> 已完成前半段 ({k - 1}/{per_class})，可稍微调整握持倾角后继续 <<<")
 
-                print(f"  [{cls_name}] {k:02d}/{per_class} -> 请做动作 (或按 u 撤回上一条)...", end="", flush=True)
-                status, res = capture_one_sample(ser, cls_id, pool, allow_live_undo=(len(cls_rows) > 0))
+                print(f"  [{cls_name}] {k:02d}/{per_class}")
+                status, res = capture_one_sample(
+                    ser, cls_id, pool, allow_live_undo=bool(cls_rows), reset_seconds=reset_seconds
+                )
                 if status == "UNDO":
                     send_cmd(ser, f"UNDO {pool}")
                     undo_resp, _ = wait_for_prefix(ser, ["OK UNDO", "ERR"], timeout=3.0)
@@ -270,8 +292,8 @@ def record_split(
                     undo_resp, _ = wait_for_prefix(ser, ["OK UNDO", "ERR"], timeout=3.0)
                     cls_rows.pop()
                     durs.pop()
-                    print(f"  已撤销最后 1 条 ({undo_resp})，请重做最后 1 次 [{cls_name}]...", end="", flush=True)
-                    st2, res = capture_one_sample(ser, cls_id, pool, allow_live_undo=False)
+                    print(f"  已撤销最后 1 条 ({undo_resp})，准备重录 [{cls_name}]。")
+                    st2, res = capture_one_sample(ser, cls_id, pool, reset_seconds=reset_seconds)
                     if st2 == "OK" and res is not None:
                         pool_total, dur_ms, frames, feats = res
                         durs.append(dur_ms)
@@ -336,6 +358,8 @@ def replace_single_class_in_csv(
     target_class: int,
     pool: str,
     count: int,
+    *,
+    reset_seconds: float = DEFAULT_RESET_SECONDS,
 ) -> None:
     if not os.path.isabs(csv_path) and not os.path.exists(csv_path):
         for directory in (RAW_DATA_DIR, SCRIPT_DIR):
@@ -387,8 +411,10 @@ def replace_single_class_in_csv(
         k = 1
         aborted = False
         while k <= count:
-            print(f"  [{cls_name}] {k:02d}/{count} -> 请做动作 (或按 u 撤回上一条)...", end="", flush=True)
-            status, res = capture_one_sample(ser, cls_id, pool, allow_live_undo=(len(new_rows) > 0))
+            print(f"  [{cls_name}] {k:02d}/{count}")
+            status, res = capture_one_sample(
+                ser, cls_id, pool, allow_live_undo=bool(new_rows), reset_seconds=reset_seconds
+            )
             if status == "UNDO":
                 send_cmd(ser, f"UNDO {pool}")
                 undo_resp, _ = wait_for_prefix(ser, ["OK UNDO", "ERR"], timeout=3.0)
@@ -430,8 +456,8 @@ def replace_single_class_in_csv(
                 undo_resp, _ = wait_for_prefix(ser, ["OK UNDO", "ERR"], timeout=3.0)
                 new_rows.pop()
                 durs.pop()
-                print(f"  已撤销最后 1 条 ({undo_resp})，请重做最后 1 次 [{cls_name}]...", end="", flush=True)
-                st2, res = capture_one_sample(ser, cls_id, pool, allow_live_undo=False)
+                print(f"  已撤销最后 1 条 ({undo_resp})，准备重录 [{cls_name}]。")
+                st2, res = capture_one_sample(ser, cls_id, pool, reset_seconds=reset_seconds)
                 if st2 == "OK" and res is not None:
                     pool_total, dur_ms, frames, feats = res
                     durs.append(dur_ms)
@@ -477,6 +503,8 @@ def main() -> None:
     parser.add_argument("--board", default=None, help="Board ID (e.g., board1, board2)")
     parser.add_argument("--train-per-class", type=int, default=20, help="TRAIN samples per class (default: 20)")
     parser.add_argument("--test-per-class", type=int, default=10, help="TEST samples per class (default: 10)")
+    parser.add_argument("--reset-seconds", type=float, default=DEFAULT_RESET_SECONDS,
+                        help="Seconds to return to the starting position before each capture (default: %(default)g)")
     parser.add_argument("--only", choices=["both", "train", "test"], default="both", help="Which split(s) to record")
     parser.add_argument("--replace-class", type=int, choices=[0, 1, 2, 3, 4], default=None,
                         help="Replace ONLY this class (0..4) inside an existing CSV file")
@@ -487,6 +515,8 @@ def main() -> None:
     parser.add_argument("--csv", default=None,
                         help="Source CSV for --replace-class (the result is saved as a new CSV)")
     args = parser.parse_args()
+    if not math.isfinite(args.reset_seconds) or args.reset_seconds <= 0:
+        parser.error("--reset-seconds must be a positive, finite number")
 
     print("================================================================")
     print("  FedGesture 数据集录制工具（默认每类 20 TRAIN + 10 TEST）")
@@ -529,7 +559,8 @@ def main() -> None:
                 print("ERROR: 板子未响应 PING。请确认已烧录 fedgesture_node.ino 且已关闭 Serial Monitor。")
                 sys.exit(1)
             print(f"连接成功: {pong}")
-            replace_single_class_in_csv(ser, args.csv, args.replace_class, args.pool, cnt)
+            replace_single_class_in_csv(ser, args.csv, args.replace_class, args.pool, cnt,
+                                        reset_seconds=args.reset_seconds)
         except KeyboardInterrupt:
             print("\n[已中断] 原 CSV 未被修改。")
         finally:
@@ -567,7 +598,8 @@ def main() -> None:
 
         if args.only in ("both", "train"):
             train_rows = record_split(
-                ser, user, board, "TRAIN", "train_s1", args.train_per_class, train_csv
+                ser, user, board, "TRAIN", "train_s1", args.train_per_class, train_csv,
+                reset_seconds=args.reset_seconds,
             )
 
         if args.only in ("both", "test"):
@@ -578,7 +610,8 @@ def main() -> None:
                 print("!" * 64)
                 input("放下并重新握好板子后，按 [Enter] 继续录制 TEST 集...")
             test_rows = record_split(
-                ser, user, board, "TEST", "test_s2", args.test_per_class, test_csv
+                ser, user, board, "TEST", "test_s2", args.test_per_class, test_csv,
+                reset_seconds=args.reset_seconds,
             )
 
         print("\n" + "=" * 64)
