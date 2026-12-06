@@ -111,21 +111,35 @@ def main() -> None:
         t0 = time.time()
         loaded = 0
         for idx, (cls_id, feats) in enumerate(samples, start=1):
-            send_cmd(ser, f"LOAD_SAMPLE {cls_id} {args.pool}")
-            ready, _ = wait_for_prefix(ser, ["READY_SAMPLE", "ERR"], timeout=3.0)
-            if not ready or ready.startswith("ERR"):
-                print(f"\nStopped at sample {idx}/{len(samples)}: {ready}")
-                break
+            ok = False
+            for attempt in range(1, 4):
+                ser.reset_input_buffer()
+                send_cmd(ser, f"LOAD_SAMPLE {cls_id} {args.pool}")
+                ready, _ = wait_for_prefix(ser, ["READY_SAMPLE", "ERR"], timeout=3.0)
+                if not ready or ready.startswith("ERR"):
+                    time.sleep(0.5)
+                    continue
 
-            payload = ",".join(f"{v:.5f}" for v in feats) + "\n"
-            ser.write(payload.encode("utf-8"))
-            ser.flush()
+                # Chunked write (~55 B/chunk) prevents Mbed OS 256 B USB-CDC RX buffer overflow
+                for start in range(0, NUM_FEATS, 6):
+                    part = ",".join(f"{v:.5f}" for v in feats[start:start + 6])
+                    sep = "\n" if (start + 6 >= NUM_FEATS) else ","
+                    ser.write((part + sep).encode("utf-8"))
+                    ser.flush()
+                    time.sleep(0.008)
 
-            ack, _ = wait_for_prefix(ser, ["OK LOAD_SAMPLE", "ERR"], timeout=5.0)
-            if not ack or ack.startswith("ERR"):
-                print(f"\nFailed on sample {idx}/{len(samples)}: {ack}")
+                ack, _ = wait_for_prefix(ser, ["OK LOAD_SAMPLE", "ERR"], timeout=6.0)
+                if ack and ack.startswith("OK LOAD_SAMPLE"):
+                    ok = True
+                    loaded += 1
+                    break
+                print(f"  Sample {idx} retry {attempt}/3 (got: {ack})")
+                time.sleep(1.0)
+                ser.reset_input_buffer()
+
+            if not ok:
+                print(f"\nFailed on sample {idx}/{len(samples)} after retries.")
                 break
-            loaded += 1
             if loaded % 25 == 0 or loaded == len(samples):
                 print(f"  Progress: {loaded}/{len(samples)} samples loaded...")
 

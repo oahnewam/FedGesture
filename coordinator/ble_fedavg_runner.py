@@ -132,20 +132,40 @@ class BoardClient:
             self.wait_prefix(["OK CLEAR", "ERR"], timeout=3.0)
 
         loaded = 0
-        for cls_id, feats in samples:
-            self.send(f"LOAD_SAMPLE {cls_id} {pool}")
-            ready, _ = self.wait_prefix(["READY_SAMPLE", "ERR"], timeout=3.0)
-            if not ready or ready.startswith("ERR"):
-                print(f"  [{self.role}] Load stopped at {loaded}/{len(samples)}: {ready}")
-                break
-            payload = ",".join(f"{v:.5f}" for v in feats) + "\n"
-            self.ser.write(payload.encode("utf-8"))
-            self.ser.flush()
-            ack, _ = self.wait_prefix(["OK LOAD_SAMPLE", "ERR"], timeout=5.0)
-            if not ack or ack.startswith("ERR"):
-                print(f"  [{self.role}] Sample ACK error: {ack}")
-                break
-            loaded += 1
+        for idx, (cls_id, feats) in enumerate(samples, start=1):
+            ok = False
+            for attempt in range(1, 4):
+                self.ser.reset_input_buffer()
+                self.send(f"LOAD_SAMPLE {cls_id} {pool}")
+                ready, _ = self.wait_prefix(["READY_SAMPLE", "ERR"], timeout=3.0)
+                if not ready or ready.startswith("ERR"):
+                    if attempt == 3:
+                        print(f"  [{self.role}] Load stopped at {loaded}/{len(samples)}: {ready}")
+                    time.sleep(0.5)
+                    continue
+
+                # Send 36 floats in 6 small chunks (~55 B each) so Mbed OS 256 B USB-CDC RX never overflows
+                for start in range(0, NUM_FEATS, 6):
+                    part = ",".join(f"{v:.5f}" for v in feats[start:start + 6])
+                    sep = "\n" if (start + 6 >= NUM_FEATS) else ","
+                    self.ser.write((part + sep).encode("utf-8"))
+                    self.ser.flush()
+                    time.sleep(0.008)
+
+                ack, _ = self.wait_prefix(["OK LOAD_SAMPLE", "ERR"], timeout=6.0)
+                if ack and ack.startswith("OK LOAD_SAMPLE"):
+                    ok = True
+                    loaded += 1
+                    break
+                print(f"  [{self.role}] Sample {idx} ACK retry {attempt}/3 (got: {ack})")
+                # Wait past firmware 5s timeout if a byte was ever lost before retrying
+                time.sleep(1.0)
+                self.ser.reset_input_buffer()
+
+            if not ok:
+                raise RuntimeError(f"[{self.role}] Failed to load sample {idx}/{len(samples)} into {pool}")
+            if loaded % 25 == 0 or loaded == len(samples):
+                print(f"  [{self.role}] Loaded {loaded}/{len(samples)} -> {pool}...")
         return loaded
 
     def train(self, epochs: int, lr: float) -> Dict[str, object]:
