@@ -17,6 +17,7 @@ Usage:
 
 import argparse
 import csv
+import math
 import os
 import re
 import sys
@@ -60,6 +61,19 @@ def wait_for_prefix(ser: serial.Serial, prefixes, timeout: float = 10.0):
     return None, lines
 
 
+def start_capture(ser: serial.Serial, class_id: int, pool: str,
+                  prompt: str, reset_seconds: float) -> bool:
+    print(f"  {prompt} — return to the starting position ({reset_seconds:g} s)...", flush=True)
+    time.sleep(reset_seconds)
+    send_cmd(ser, f"COLLECT {class_id} {pool}")
+    ready, _ = wait_for_prefix(ser, ["READY_CAPTURE", "ERR"], timeout=3.0)
+    if not ready or ready.startswith("ERR"):
+        print(f"  Board error: {ready or 'no READY_CAPTURE reply'}")
+        return False
+    print("  Go! Perform the gesture now.", flush=True)
+    return True
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Collect labeled 6-axis IMU gesture sessions via USB Serial.")
     parser.add_argument("--port", required=True, help="Serial port (e.g., COM3 or /dev/ttyACM0)")
@@ -69,8 +83,12 @@ def main() -> None:
     parser.add_argument("--session", type=int, required=True, help="Independent session index (e.g., 1, 2, 3)")
     parser.add_argument("--pool", choices=["TRAIN", "TEST"], default="TRAIN", help="On-device SRAM pool target")
     parser.add_argument("--per-class", type=int, default=10, help="Samples to collect per class")
+    parser.add_argument("--reset-seconds", type=float, default=3.0,
+                        help="Seconds to return to the starting position before each capture (default: 2)")
     parser.add_argument("--out-dir", default=os.path.join("data", "raw"), help="Output directory for CSV archive")
     args = parser.parse_args()
+    if not math.isfinite(args.reset_seconds) or args.reset_seconds <= 0:
+        parser.error("--reset-seconds must be a positive, finite number")
 
     os.makedirs(args.out_dir, exist_ok=True)
     csv_name = f"{args.user}_{args.board}_session{args.session}_{args.pool.lower()}.csv"
@@ -115,11 +133,8 @@ def main() -> None:
 
             collected = 0
             while collected < args.per_class:
-                print(f"  [{cls_name}] Sample {collected + 1}/{args.per_class} -> Perform gesture now...", end="", flush=True)
-                send_cmd(ser, f"COLLECT {cls_id} {args.pool}")
-                ready, _ = wait_for_prefix(ser, ["READY_CAPTURE", "ERR"], timeout=3.0)
-                if not ready or ready.startswith("ERR"):
-                    print(f"\n  Board error: {ready}")
+                prompt = f"[{cls_name}] Sample {collected + 1}/{args.per_class}"
+                if not start_capture(ser, cls_id, args.pool, prompt, args.reset_seconds):
                     break
 
                 sample_line = None
@@ -150,7 +165,7 @@ def main() -> None:
                     print(f"\n  Warning: expected 36 features, got {len(feats)}")
                     continue
 
-                print(f" captured (dur={dur_str}ms, frames={frames_str}, pool_total={cnt_str})")
+                print(f"  Captured (dur={dur_str}ms, frames={frames_str}, pool_total={cnt_str})")
 
                 # Quick optional undo prompt via single key (Enter = accept, u = undo)
                 # Keep workflow brisk: auto-accept unless user asks for verify mode
@@ -169,9 +184,10 @@ def main() -> None:
                     undo_resp, _ = wait_for_prefix(ser, ["OK UNDO"], timeout=3.0)
                     rows.pop()
                     collected -= 1
-                    print(f"  Undone ({undo_resp}). Re-recording 1 sample...")
-                    send_cmd(ser, f"COLLECT {cls_id} {args.pool}")
-                    wait_for_prefix(ser, ["READY_CAPTURE"], timeout=3.0)
+                    print(f"  Undone ({undo_resp}).")
+                    prompt = f"[{cls_name}] Re-record sample {collected + 1}"
+                    if not start_capture(ser, cls_id, args.pool, prompt, args.reset_seconds):
+                        break
                     sample_line = None
                     while True:
                         line = ser.readline().decode("utf-8", errors="ignore").strip()
