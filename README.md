@@ -73,3 +73,4 @@ FedGesture/
    pip install -r requirements.txt
    ```
 3. **Hardware Check**: Upload `firmware/gesture_sensor_check/gesture_sensor_check.ino` and open Serial Monitor at `115200 baud`.
+4. **Board-to-Board BLE Federated Learning**: Follow [docs/BLE_FEDAVG_GUIDE.md](docs/BLE_FEDAVG_GUIDE.md) for the step-by-step two-PC / two-board BLE FedAvg workflow.
