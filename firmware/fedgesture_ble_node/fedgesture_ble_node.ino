@@ -21,7 +21,7 @@
 // =========================================================================
 // CHANGE THIS FOR EACH BOARD:  1 = Board 1 (Central), 0 = Board 2 (Peripheral)
 // =========================================================================
-#define NODE_ROLE_CENTRAL 0
+#define NODE_ROLE_CENTRAL 1
 
 #include <Arduino_LSM9DS1.h>
 #include <math.h>
