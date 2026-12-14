@@ -1,0 +1,4 @@
+timestamp,round,role,node_port,n_train,train_ms,train_loss,train_acc_pct,delta_w_norm,pre_eval_acc_pct,pre_eval_f1,pre_eval_far_pct,ble_ok,ble_up_ms,ble_down_ms,ble_total_ms,ble_retries,ble_bytes,global_sum,post_eval_acc_pct,post_eval_f1,post_eval_far_pct,infer_us,n_test,post_cm,cross_acc_pct,cross_f1,cross_far_pct
+2026-12-06T18:45:38,0,central,COM5,,,,,,,,,,,,,,,,18.0,0.1194,30.0,293.7,50,"0,2,0,0,8,0,0,0,0,10,0,2,2,0,6,2,2,2,0,4,1,2,0,0,7",,,
+2026-12-06T18:46:20,1,central,COM5,100,698,0.4929,83.0,6.2138,80.0,0.8054,20.0,0,,,,,,,,,,,,,,,
+2026-12-06T18:47:02,2,central,COM5,100,701,0.2869,93.0,2.6828,84.0,0.844,10.0,0,,,,,,,,,,,,,,,
