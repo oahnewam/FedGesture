@@ -13,11 +13,11 @@ structured metrics for the Final Report (results/logs/stage3_ble_fedavg_*.csv).
 Supports TWO deployment topologies:
   1) Two separate PCs (1 board per PC):
        PC 2 (Board 2, Peripheral):
-         python coordinator/ble_fedavg_runner.py --role peripheral --port COM4 --rounds 5 --local-epochs 10 ^
+         python coordinator/ble_fedavg_runner.py --role peripheral --port COM4 --rounds 10 --local-epochs 10 ^
              --train-csv data/raw/userB_board2_train.csv --test-csv data/raw/userB_board2_test.csv
        PC 1 (Board 1, Central / Aggregator):
-         python coordinator/ble_fedavg_runner.py --role central --port COM5 --rounds 5 --local-epochs 10 ^
-             --train-csv data/raw/userA_board1_train.csv --test-csv data/raw/userA_board1_test.csv
+         python coordinator/ble_fedavg_runner.py --role central --port COM5 --rounds 10 --local-epochs 10 ^
+             --train-csv data/raw/userA_twoclass_train.csv --test-csv data/raw/user_board_test.csv
 
   2) One PC connected to both boards simultaneously (still uses TRUE BLE for weight sync!):
        python coordinator/ble_fedavg_runner.py --role both --central-port COM5 --peripheral-port COM4 ^
