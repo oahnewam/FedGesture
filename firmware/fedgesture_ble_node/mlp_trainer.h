@@ -186,7 +186,7 @@ struct GestureMLP {
   // Runs mini-batch SGD + Momentum + L2 directly on-device.
   // For a batch B of size |B|, the regularized objective is
   // J_B = (1 / |B|) * sum_s[-log(p_s[y_s])] + (lambda / 2) * (||W1||_F^2 + ||W2||_F^2).
-  // lr = learning rate (eta), momentum = mu, weightDecay = lambda.
+  // lr = learning rate, momentum = mu, weightDecay = lambda.
   // L2 regularization applies to the weight matrices. The biases use the data gradients.
   // Optional callback reports (epoch, totalEpochs, loss, accPercent).
   typedef void (*EpochCallback)(int epoch, int totalEpochs, float loss, float accPct);
@@ -249,6 +249,7 @@ struct GestureMLP {
           for (int h = 0; h < HIDDEN_DIM; h++) dW2[c][h] = 0.0f;
         }
 
+        // forward propagation
         for (int idx = bStart; idx < bEnd; idx++) {
           const int sIdx = order[idx];
           const int label = (int)y[sIdx];
@@ -259,7 +260,6 @@ struct GestureMLP {
 
           // Cross-entropy for one sample: L = -sum_c y[c] * log(p[c]) = -log(p[label]),
           // where y[c] is the one-hot target. Clip the reported probability at 1e-7
-          // before log(). Backpropagation below uses the original softmax probabilities.
           float py = probs[label];
           if (py < 1e-7f) py = 1e-7f;
           epochLoss -= logf(py);
@@ -267,7 +267,6 @@ struct GestureMLP {
 
           // Softmax + cross-entropy gradient (output error): delta2[c] = p[c] - y[c].
           // dL/db2[c] = delta2[c], dL/dW2[c][h] = delta2[c] * a[h].
-          // Accumulate these per-sample gradients over the mini-batch.
           float dLogits[NUM_CLASSES];
           for (int c = 0; c < NUM_CLASSES; c++) {
             dLogits[c] = probs[c] - ((c == label) ? 1.0f : 0.0f);
@@ -293,7 +292,7 @@ struct GestureMLP {
           }
         }
 
-        // Average accumulated gradients over the actual batch size (including the last partial batch).
+        // Average accumulated gradients over the actual batch size. lambda--> weightDecay, mu-->momentum, eta-->lr
         // For each weight W: g = (sum_s dL_s/dW) / |B| + lambda * W.
         // For each bias b:  g = (sum_s dL_s/db) / |B|.
         // Momentum SGD step for any parameter theta:
@@ -325,7 +324,8 @@ struct GestureMLP {
       res.finalLoss = epochLoss / (float)nSamples;
       res.finalAcc = 100.0f * (float)correct / (float)nSamples;
 
-      if (cb && (ep == 1 || ep % 5 == 0 || ep == epochs)) {
+      // Emit each epoch's metrics so the host can reconstruct the training curves.
+      if (cb) {
         cb(ep, epochs, res.finalLoss, res.finalAcc);
       }
     }

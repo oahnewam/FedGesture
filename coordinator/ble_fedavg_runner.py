@@ -31,6 +31,7 @@ Supports TWO deployment topologies:
 
 import argparse
 import csv
+import json
 import os
 import re
 import sys
@@ -50,6 +51,7 @@ NUM_FEATS = 36
 RE_TRAIN = re.compile(
     r"^OK TRAIN ms=(\d+) dw=([-\d.]+) n=(\d+) loss=([-\d.]+) acc=([-\d.]+)"
 )
+RE_EPOCH = re.compile(r"^EPOCH (\d+)/(\d+) loss=([-\d.]+) acc=([-\d.]+)$")
 RE_EVAL = re.compile(
     r"^OK EVAL acc=([-\d.]+) macro_f1=([-\d.]+) far=([-\d.]+) infer_us=([-\d.]+) n=(\d+) cm=([\d,]+)"
 )
@@ -67,6 +69,7 @@ LOG_HEADER = [
     "ble_ok", "ble_up_ms", "ble_down_ms", "ble_total_ms", "ble_retries", "ble_bytes", "global_sum",
     "post_eval_acc_pct", "post_eval_f1", "post_eval_far_pct", "infer_us", "n_test", "post_cm",
     "cross_acc_pct", "cross_f1", "cross_far_pct",
+    "pre_cm", "train_epochs", "epoch_metrics",
 ]
 
 
@@ -170,18 +173,30 @@ class BoardClient:
 
     def train(self, epochs: int, lr: float) -> Dict[str, object]:
         self.send(f"TRAIN {epochs} {lr}")
-        resp, _ = self.wait_prefix(["OK TRAIN", "ERR"], timeout=60.0)
+        resp, lines = self.wait_prefix(["OK TRAIN", "ERR"], timeout=60.0)
         if not resp or resp.startswith("ERR"):
             raise RuntimeError(f"[{self.role}] TRAIN failed: {resp}")
         m = RE_TRAIN.match(resp)
         if not m:
             raise RuntimeError(f"[{self.role}] Could not parse TRAIN line: {resp}")
+        epoch_metrics = []
+        for line in lines:
+            match = RE_EPOCH.match(line)
+            if match:
+                epoch_metrics.append({
+                    "epoch": int(match.group(1)),
+                    "total_epochs": int(match.group(2)),
+                    "loss": float(match.group(3)),
+                    "acc_pct": float(match.group(4)),
+                })
         return {
             "ms": int(m.group(1)),
             "dw": float(m.group(2)),
             "n_train": int(m.group(3)),
             "loss": float(m.group(4)),
             "acc": float(m.group(5)),
+            "train_epochs": epoch_metrics[0]["total_epochs"] if epoch_metrics else max(1, epochs),
+            "epoch_metrics": epoch_metrics,
         }
 
     def evaluate(self) -> Optional[Dict[str, object]]:
@@ -304,6 +319,9 @@ def make_row(
         cross.get("acc", ""),
         cross.get("f1", ""),
         cross.get("far", ""),
+        pre.get("cm", ""),
+        tr.get("train_epochs", ""),
+        json.dumps(tr["epoch_metrics"]) if tr.get("epoch_metrics") else "",
     ]
 
 
@@ -325,6 +343,7 @@ def run_single_pc_role(args: argparse.Namespace) -> None:
                 print(f"[{role}] Loaded {n_te} TEST samples from {args.test_csv}")
 
         print(f"[{role}] {node.init_random(args.seed)}")
+
         r0_eval = node.evaluate()
         if r0_eval:
             print(f"[Round 0 | Random Init] Acc={r0_eval['acc']:.2f}%  F1={r0_eval['f1']:.4f}  FAR={r0_eval['far']:.2f}%")
