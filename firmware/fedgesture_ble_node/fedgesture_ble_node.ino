@@ -266,6 +266,12 @@ static float currentWeightChecksum() {
   return bleWeightChecksum(bleLocalFlat);
 }
 
+constexpr unsigned long BLE_ROUND_START_DELAY_MS = 400;
+constexpr unsigned long BLE_ROUND_RETRY_DELAY_MS = 800;
+constexpr int BLE_ROUND_MAX_ATTEMPTS = 3;
+constexpr unsigned long BLE_MASTER_ROUND_PAUSE_MS = 500;
+constexpr unsigned long BLE_WORKER_ROUND_PAUSE_MS = 200;
+
 static void runAutoBleFederated(int rounds, int localEpochs, float lr, uint32_t seed) {
   if (trainCount < NUM_CLASSES) {
     Serial.println(F("ERR AUTO_BLE_FL not_enough_train_samples"));
@@ -309,16 +315,16 @@ static void runAutoBleFederated(int rounds, int localEpochs, float lr, uint32_t 
     // 2. Board-to-board BLE FedAvg synchronization (with retry on Central)
     bool synced = false;
 #if NODE_ROLE_CENTRAL == 1
-    delay(400); // Give Peripheral a brief head start to begin advertising
-    for (int attempt = 1; attempt <= 3 && !synced; attempt++) {
+    delay(BLE_ROUND_START_DELAY_MS); // Give Peripheral a brief head start to begin advertising
+    for (int attempt = 1; attempt <= BLE_ROUND_MAX_ATTEMPTS && !synced; attempt++) {
       if (attempt > 1) {
         Serial.print(F("BLE_RETRY attempt=")); Serial.println(attempt);
-        delay(800);
+        delay(BLE_ROUND_RETRY_DELAY_MS);
       }
       synced = runBleFedAvgRound(model, trainCount);
     }
 #else
-    synced = runBleServeOnce(model, trainCount, 60000UL);
+    synced = runBleServeOnce(model, trainCount);
 #endif
 
     if (!synced) {
@@ -342,7 +348,7 @@ static void runAutoBleFederated(int rounds, int localEpochs, float lr, uint32_t 
     Serial.print(F(" sum=")); Serial.println(gSum, 4);
 
     // Brief pause between rounds so both boards finish disconnecting cleanly
-    delay(NODE_ROLE_CENTRAL ? 500 : 200);
+    delay(NODE_ROLE_CENTRAL ? BLE_MASTER_ROUND_PAUSE_MS : BLE_WORKER_ROUND_PAUSE_MS);
   }
 
   Serial.print(F("OK FED_DONE role="));
@@ -362,6 +368,198 @@ static bool parsePoolToken(const char* tok, bool &isTest) {
     return true;
   }
   return false;
+}
+
+// Serial command handlers keep argument parsing and command-specific actions together.
+static void handleInit() {
+  char* seedTok = strtok(nullptr, " \t");
+  uint32_t seed = seedTok ? (uint32_t)strtoul(seedTok, nullptr, 10) : 42UL;
+  model.initRandom(seed);
+  Serial.print(F("OK INIT seed=")); Serial.println(seed);
+}
+
+static void handleCollect(bool isStream) {
+  char* clsTok = strtok(nullptr, " \t");
+  char* poolTok = strtok(nullptr, " \t");
+  int cls = clsTok ? atoi(clsTok) : -1;
+  bool isTest = false;
+  if (cls < 0 || cls >= NUM_CLASSES || !parsePoolToken(poolTok, isTest)) {
+    Serial.println(F("ERR USAGE COLLECT <0..4> <TRAIN|TEST>"));
+    return;
+  }
+  activeClass = cls;
+  targetIsTest = isTest;
+  capturing = false;
+  nodeState = isStream ? STATE_COLLECT_CONT : STATE_COLLECT_ONE;
+  Serial.print(F("READY_CAPTURE mode=")); Serial.print(isStream ? F("STREAM") : F("ONE"));
+  Serial.print(F(" pool=")); Serial.print(targetIsTest ? F("TEST") : F("TRAIN"));
+  Serial.print(F(" class=")); Serial.print(activeClass);
+  Serial.print(F(" name=")); Serial.println(CLASS_NAMES[activeClass]);
+}
+
+static void handleUndo() {
+  char* poolTok = strtok(nullptr, " \t");
+  bool isTest = false;
+  if (!parsePoolToken(poolTok, isTest)) {
+    Serial.println(F("ERR USAGE UNDO <TRAIN|TEST>"));
+    return;
+  }
+  if (isTest) {
+    if (testCount > 0) testCount--;
+    Serial.print(F("OK UNDO pool=TEST count=")); Serial.println(testCount);
+  } else {
+    if (trainCount > 0) trainCount--;
+    Serial.print(F("OK UNDO pool=TRAIN count=")); Serial.println(trainCount);
+  }
+}
+
+static void handleClear() {
+  char* poolTok = strtok(nullptr, " \t");
+  if (!poolTok) {
+    Serial.println(F("ERR USAGE CLEAR <TRAIN|TEST|ALL>"));
+    return;
+  }
+  if (strcmp(poolTok, "ALL") == 0 || strcmp(poolTok, "all") == 0) {
+    trainCount = 0; testCount = 0;
+    Serial.println(F("OK CLEAR pool=ALL"));
+  } else if (strcmp(poolTok, "TRAIN") == 0 || strcmp(poolTok, "train") == 0) {
+    trainCount = 0;
+    Serial.println(F("OK CLEAR pool=TRAIN"));
+  } else if (strcmp(poolTok, "TEST") == 0 || strcmp(poolTok, "test") == 0) {
+    testCount = 0;
+    Serial.println(F("OK CLEAR pool=TEST"));
+  } else {
+    Serial.println(F("ERR USAGE CLEAR <TRAIN|TEST|ALL>"));
+  }
+}
+
+static void handleClearClass() {
+  char* clsTok = strtok(nullptr, " \t");
+  char* poolTok = strtok(nullptr, " \t");
+  int cls = clsTok ? atoi(clsTok) : -1;
+  bool isTest = false;
+  if (cls < 0 || cls >= NUM_CLASSES || !parsePoolToken(poolTok, isTest)) {
+    Serial.println(F("ERR USAGE CLEAR_CLASS <0..4> <TRAIN|TEST>"));
+    return;
+  }
+  int removed = 0;
+  if (!isTest) {
+    int wIdx = 0;
+    for (int i = 0; i < trainCount; i++) {
+      if ((int)trainY[i] == cls) { removed++; }
+      else {
+        if (wIdx != i) {
+          memcpy(trainX[wIdx], trainX[i], sizeof(float) * NUM_FEATS);
+          trainY[wIdx] = trainY[i];
+        }
+        wIdx++;
+      }
+    }
+    trainCount = wIdx;
+    Serial.print(F("OK CLEAR_CLASS pool=TRAIN class=")); Serial.print(cls);
+    Serial.print(F(" removed=")); Serial.print(removed);
+    Serial.print(F(" remaining=")); Serial.println(trainCount);
+  } else {
+    int wIdx = 0;
+    for (int i = 0; i < testCount; i++) {
+      if ((int)testY[i] == cls) { removed++; }
+      else {
+        if (wIdx != i) {
+          memcpy(testX[wIdx], testX[i], sizeof(float) * NUM_FEATS);
+          testY[wIdx] = testY[i];
+        }
+        wIdx++;
+      }
+    }
+    testCount = wIdx;
+    Serial.print(F("OK CLEAR_CLASS pool=TEST class=")); Serial.print(cls);
+    Serial.print(F(" removed=")); Serial.print(removed);
+    Serial.print(F(" remaining=")); Serial.println(testCount);
+  }
+}
+
+static void handleLoadSample() {
+  nodeState = STATE_IDLE;
+  capturing = false;
+  char* clsTok = strtok(nullptr, " \t");
+  char* poolTok = strtok(nullptr, " \t");
+  int cls = clsTok ? atoi(clsTok) : -1;
+  bool isTest = false;
+  if (cls < 0 || cls >= NUM_CLASSES || !parsePoolToken(poolTok, isTest)) {
+    Serial.println(F("ERR USAGE LOAD_SAMPLE <0..4> <TRAIN|TEST>"));
+    return;
+  }
+  if (!isTest && trainCount >= MAX_TRAIN_SAMPLES) { Serial.println(F("ERR TRAIN_POOL_FULL")); return; }
+  if (isTest && testCount >= MAX_TEST_SAMPLES) { Serial.println(F("ERR TEST_POOL_FULL")); return; }
+  float feat[NUM_FEATS];
+  if (!recvSampleSerial(feat)) { Serial.println(F("ERR LOAD_SAMPLE timeout")); return; }
+  if (!isTest) {
+    memcpy(trainX[trainCount], feat, sizeof(feat));
+    trainY[trainCount] = (uint8_t)cls;
+    trainCount++;
+    Serial.print(F("OK LOAD_SAMPLE pool=TRAIN class=")); Serial.print(cls);
+    Serial.print(F(" count=")); Serial.println(trainCount);
+  } else {
+    memcpy(testX[testCount], feat, sizeof(feat));
+    testY[testCount] = (uint8_t)cls;
+    testCount++;
+    Serial.print(F("OK LOAD_SAMPLE pool=TEST class=")); Serial.print(cls);
+    Serial.print(F(" count=")); Serial.println(testCount);
+  }
+}
+
+static void handleTrain() {
+  nodeState = STATE_IDLE;
+  capturing = false;
+  if (trainCount < NUM_CLASSES) {
+    Serial.println(F("ERR TRAIN not_enough_samples"));
+    return;
+  }
+  char* epTok = strtok(nullptr, " \t");
+  char* lrTok = strtok(nullptr, " \t");
+  int epochs = epTok ? atoi(epTok) : 10;
+  float lr = lrTok ? (float)atof(lrTok) : DEFAULT_LR;
+  if (epochs < 1) epochs = 1;
+  if (lr <= 0.0f) lr = DEFAULT_LR;
+
+  TrainResult r = model.trainEpochs(
+      trainX, trainY, trainCount,
+      epochs, lr, DEFAULT_MOMENTUM, DEFAULT_WEIGHT_DECAY, DEFAULT_BATCH_SIZE,
+      arduinoMillis, onEpochProgress);
+
+  Serial.print(F("OK TRAIN ms=")); Serial.print(r.elapsedMs);
+  Serial.print(F(" dw=")); Serial.print(r.weightDeltaNorm, 4);
+  Serial.print(F(" n=")); Serial.print(trainCount);
+  Serial.print(F(" loss=")); Serial.print(r.finalLoss, 4);
+  Serial.print(F(" acc=")); Serial.println(r.finalAcc, 1);
+}
+
+static void handleSetWeights() {
+  nodeState = STATE_IDLE;
+  float csum = 0.0f;
+  if (recvWeightsSerial(model, csum)) {
+    Serial.print(F("OK SET_WEIGHTS len=")); Serial.print(TOTAL_PARAMS);
+    Serial.print(F(" sum=")); Serial.println(csum, 4);
+  } else {
+    Serial.println(F("ERR SET_WEIGHTS timeout"));
+  }
+}
+
+static void handleAutoBleFederated() {
+  nodeState = STATE_IDLE;
+  capturing = false;
+  char* rTok = strtok(nullptr, " \t");
+  char* eTok = strtok(nullptr, " \t");
+  char* lTok = strtok(nullptr, " \t");
+  char* sTok = strtok(nullptr, " \t");
+  int rounds = rTok ? atoi(rTok) : 5;
+  int epochs = eTok ? atoi(eTok) : 10;
+  float lr = lTok ? (float)atof(lTok) : DEFAULT_LR;
+  uint32_t seed = sTok ? (uint32_t)strtoul(sTok, nullptr, 10) : 42UL;
+  if (rounds < 1) rounds = 1;
+  if (epochs < 1) epochs = 1;
+  if (lr <= 0.0f) lr = DEFAULT_LR;
+  runAutoBleFederated(rounds, epochs, lr, seed);
 }
 
 static void processCommand(char* line) {
@@ -385,160 +583,24 @@ static void processCommand(char* line) {
     nodeState = STATE_IDLE;
     calibrateIMU();
   } else if (strcmp(cmd, "INIT") == 0) {
-    char* seedTok = strtok(nullptr, " \t");
-    uint32_t seed = seedTok ? (uint32_t)strtoul(seedTok, nullptr, 10) : 42UL;
-    model.initRandom(seed);
-    Serial.print(F("OK INIT seed=")); Serial.println(seed);
+    handleInit();
   } else if (strcmp(cmd, "COLLECT") == 0 || strcmp(cmd, "STREAM") == 0) {
-    bool isStream = (strcmp(cmd, "STREAM") == 0);
-    char* clsTok = strtok(nullptr, " \t");
-    char* poolTok = strtok(nullptr, " \t");
-    int cls = clsTok ? atoi(clsTok) : -1;
-    bool isTest = false;
-    if (cls < 0 || cls >= NUM_CLASSES || !parsePoolToken(poolTok, isTest)) {
-      Serial.println(F("ERR USAGE COLLECT <0..4> <TRAIN|TEST>"));
-      return;
-    }
-    activeClass = cls;
-    targetIsTest = isTest;
-    capturing = false;
-    nodeState = isStream ? STATE_COLLECT_CONT : STATE_COLLECT_ONE;
-    Serial.print(F("READY_CAPTURE mode=")); Serial.print(isStream ? F("STREAM") : F("ONE"));
-    Serial.print(F(" pool=")); Serial.print(targetIsTest ? F("TEST") : F("TRAIN"));
-    Serial.print(F(" class=")); Serial.print(activeClass);
-    Serial.print(F(" name=")); Serial.println(CLASS_NAMES[activeClass]);
+    handleCollect(strcmp(cmd, "STREAM") == 0);
   } else if (strcmp(cmd, "STOP") == 0 || strcmp(cmd, "LIVE_OFF") == 0) {
     nodeState = STATE_IDLE;
     capturing = false;
     digitalWrite(LED_BUILTIN, LOW);
     Serial.println(F("OK STOP"));
   } else if (strcmp(cmd, "UNDO") == 0) {
-    char* poolTok = strtok(nullptr, " \t");
-    bool isTest = false;
-    if (!parsePoolToken(poolTok, isTest)) {
-      Serial.println(F("ERR USAGE UNDO <TRAIN|TEST>"));
-      return;
-    }
-    if (isTest) {
-      if (testCount > 0) testCount--;
-      Serial.print(F("OK UNDO pool=TEST count=")); Serial.println(testCount);
-    } else {
-      if (trainCount > 0) trainCount--;
-      Serial.print(F("OK UNDO pool=TRAIN count=")); Serial.println(trainCount);
-    }
+    handleUndo();
   } else if (strcmp(cmd, "CLEAR") == 0) {
-    char* poolTok = strtok(nullptr, " \t");
-    if (!poolTok) {
-      Serial.println(F("ERR USAGE CLEAR <TRAIN|TEST|ALL>"));
-      return;
-    }
-    if (strcmp(poolTok, "ALL") == 0 || strcmp(poolTok, "all") == 0) {
-      trainCount = 0; testCount = 0;
-      Serial.println(F("OK CLEAR pool=ALL"));
-    } else if (strcmp(poolTok, "TRAIN") == 0 || strcmp(poolTok, "train") == 0) {
-      trainCount = 0;
-      Serial.println(F("OK CLEAR pool=TRAIN"));
-    } else if (strcmp(poolTok, "TEST") == 0 || strcmp(poolTok, "test") == 0) {
-      testCount = 0;
-      Serial.println(F("OK CLEAR pool=TEST"));
-    } else {
-      Serial.println(F("ERR USAGE CLEAR <TRAIN|TEST|ALL>"));
-    }
+    handleClear();
   } else if (strcmp(cmd, "CLEAR_CLASS") == 0) {
-    char* clsTok = strtok(nullptr, " \t");
-    char* poolTok = strtok(nullptr, " \t");
-    int cls = clsTok ? atoi(clsTok) : -1;
-    bool isTest = false;
-    if (cls < 0 || cls >= NUM_CLASSES || !parsePoolToken(poolTok, isTest)) {
-      Serial.println(F("ERR USAGE CLEAR_CLASS <0..4> <TRAIN|TEST>"));
-      return;
-    }
-    int removed = 0;
-    if (!isTest) {
-      int wIdx = 0;
-      for (int i = 0; i < trainCount; i++) {
-        if ((int)trainY[i] == cls) { removed++; }
-        else {
-          if (wIdx != i) {
-            memcpy(trainX[wIdx], trainX[i], sizeof(float) * NUM_FEATS);
-            trainY[wIdx] = trainY[i];
-          }
-          wIdx++;
-        }
-      }
-      trainCount = wIdx;
-      Serial.print(F("OK CLEAR_CLASS pool=TRAIN class=")); Serial.print(cls);
-      Serial.print(F(" removed=")); Serial.print(removed);
-      Serial.print(F(" remaining=")); Serial.println(trainCount);
-    } else {
-      int wIdx = 0;
-      for (int i = 0; i < testCount; i++) {
-        if ((int)testY[i] == cls) { removed++; }
-        else {
-          if (wIdx != i) {
-            memcpy(testX[wIdx], testX[i], sizeof(float) * NUM_FEATS);
-            testY[wIdx] = testY[i];
-          }
-          wIdx++;
-        }
-      }
-      testCount = wIdx;
-      Serial.print(F("OK CLEAR_CLASS pool=TEST class=")); Serial.print(cls);
-      Serial.print(F(" removed=")); Serial.print(removed);
-      Serial.print(F(" remaining=")); Serial.println(testCount);
-    }
+    handleClearClass();
   } else if (strcmp(cmd, "LOAD_SAMPLE") == 0) {
-    nodeState = STATE_IDLE;
-    capturing = false;
-    char* clsTok = strtok(nullptr, " \t");
-    char* poolTok = strtok(nullptr, " \t");
-    int cls = clsTok ? atoi(clsTok) : -1;
-    bool isTest = false;
-    if (cls < 0 || cls >= NUM_CLASSES || !parsePoolToken(poolTok, isTest)) {
-      Serial.println(F("ERR USAGE LOAD_SAMPLE <0..4> <TRAIN|TEST>"));
-      return;
-    }
-    if (!isTest && trainCount >= MAX_TRAIN_SAMPLES) { Serial.println(F("ERR TRAIN_POOL_FULL")); return; }
-    if (isTest && testCount >= MAX_TEST_SAMPLES) { Serial.println(F("ERR TEST_POOL_FULL")); return; }
-    float feat[NUM_FEATS];
-    if (!recvSampleSerial(feat)) { Serial.println(F("ERR LOAD_SAMPLE timeout")); return; }
-    if (!isTest) {
-      memcpy(trainX[trainCount], feat, sizeof(feat));
-      trainY[trainCount] = (uint8_t)cls;
-      trainCount++;
-      Serial.print(F("OK LOAD_SAMPLE pool=TRAIN class=")); Serial.print(cls);
-      Serial.print(F(" count=")); Serial.println(trainCount);
-    } else {
-      memcpy(testX[testCount], feat, sizeof(feat));
-      testY[testCount] = (uint8_t)cls;
-      testCount++;
-      Serial.print(F("OK LOAD_SAMPLE pool=TEST class=")); Serial.print(cls);
-      Serial.print(F(" count=")); Serial.println(testCount);
-    }
+    handleLoadSample();
   } else if (strcmp(cmd, "TRAIN") == 0) {
-    nodeState = STATE_IDLE;
-    capturing = false;
-    if (trainCount < NUM_CLASSES) {
-      Serial.println(F("ERR TRAIN not_enough_samples"));
-      return;
-    }
-    char* epTok = strtok(nullptr, " \t");
-    char* lrTok = strtok(nullptr, " \t");
-    int epochs = epTok ? atoi(epTok) : 10;
-    float lr = lrTok ? (float)atof(lrTok) : DEFAULT_LR;
-    if (epochs < 1) epochs = 1;
-    if (lr <= 0.0f) lr = DEFAULT_LR;
-
-    TrainResult r = model.trainEpochs(
-        trainX, trainY, trainCount,
-        epochs, lr, DEFAULT_MOMENTUM, DEFAULT_WEIGHT_DECAY, DEFAULT_BATCH_SIZE,
-        arduinoMillis, onEpochProgress);
-
-    Serial.print(F("OK TRAIN ms=")); Serial.print(r.elapsedMs);
-    Serial.print(F(" dw=")); Serial.print(r.weightDeltaNorm, 4);
-    Serial.print(F(" n=")); Serial.print(trainCount);
-    Serial.print(F(" loss=")); Serial.print(r.finalLoss, 4);
-    Serial.print(F(" acc=")); Serial.println(r.finalAcc, 1);
+    handleTrain();
   } else if (strcmp(cmd, "EVAL") == 0) {
     nodeState = STATE_IDLE;
     evaluateOnTestPool();
@@ -550,14 +612,7 @@ static void processCommand(char* line) {
     nodeState = STATE_IDLE;
     sendWeightsSerial(model, trainCount);
   } else if (strcmp(cmd, "SET_WEIGHTS") == 0) {
-    nodeState = STATE_IDLE;
-    float csum = 0.0f;
-    if (recvWeightsSerial(model, csum)) {
-      Serial.print(F("OK SET_WEIGHTS len=")); Serial.print(TOTAL_PARAMS);
-      Serial.print(F(" sum=")); Serial.println(csum, 4);
-    } else {
-      Serial.println(F("ERR SET_WEIGHTS timeout"));
-    }
+    handleSetWeights();
   } else if (strcmp(cmd, "WEIGHT_SUM") == 0) {
     Serial.print(F("OK WEIGHT_SUM sum="));
     Serial.println(currentWeightChecksum(), 4);
@@ -568,41 +623,15 @@ static void processCommand(char* line) {
     capturing = false;
     runBleFedAvgRound(model, trainCount);
   } else if (strcmp(cmd, "BLE_MASTER") == 0) {
-    nodeState = STATE_IDLE;
-    capturing = false;
-    char* rTok = strtok(nullptr, " \t");
-    char* eTok = strtok(nullptr, " \t");
-    char* lTok = strtok(nullptr, " \t");
-    char* sTok = strtok(nullptr, " \t");
-    int rounds = rTok ? atoi(rTok) : 5;
-    int epochs = eTok ? atoi(eTok) : 10;
-    float lr = lTok ? (float)atof(lTok) : DEFAULT_LR;
-    uint32_t seed = sTok ? (uint32_t)strtoul(sTok, nullptr, 10) : 42UL;
-    if (rounds < 1) rounds = 1;
-    if (epochs < 1) epochs = 1;
-    if (lr <= 0.0f) lr = DEFAULT_LR;
-    runAutoBleFederated(rounds, epochs, lr, seed);
+    handleAutoBleFederated();
   }
 #else
   else if (strcmp(cmd, "BLE_SERVE") == 0) {
     nodeState = STATE_IDLE;
     capturing = false;
-    runBleServeOnce(model, trainCount, 60000UL);
+    runBleServeOnce(model, trainCount);
   } else if (strcmp(cmd, "BLE_WORKER") == 0) {
-    nodeState = STATE_IDLE;
-    capturing = false;
-    char* rTok = strtok(nullptr, " \t");
-    char* eTok = strtok(nullptr, " \t");
-    char* lTok = strtok(nullptr, " \t");
-    char* sTok = strtok(nullptr, " \t");
-    int rounds = rTok ? atoi(rTok) : 5;
-    int epochs = eTok ? atoi(eTok) : 10;
-    float lr = lTok ? (float)atof(lTok) : DEFAULT_LR;
-    uint32_t seed = sTok ? (uint32_t)strtoul(sTok, nullptr, 10) : 42UL;
-    if (rounds < 1) rounds = 1;
-    if (epochs < 1) epochs = 1;
-    if (lr <= 0.0f) lr = DEFAULT_LR;
-    runAutoBleFederated(rounds, epochs, lr, seed);
+    handleAutoBleFederated();
   }
 #endif
   else {
